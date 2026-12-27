@@ -16,3 +16,8 @@ uv.lock
 .DS_Store
 *.log
 workspace/
+/.kama-demo/
+/web/node_modules/
+/web/.vite/
+*.tsbuildinfo
+.env.local

@@ -18,6 +18,9 @@ dependencies = [
     "httpx[socks]>=0.28.1",
 ]
 
+[project.optional-dependencies]
+web = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "websockets>=13,<17"]
+
 # 安装后可在 PATH 中执行的入口：`kama` / `kama-core` / `kama-tui`
 [project.scripts]
 kama = "kama_claude.cli.main:main"
