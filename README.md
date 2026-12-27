@@ -1,5 +1,22 @@
 # KamaClaude
 
+## 本地 Web 演示
+
+当前分支提供了 [云端改进方案与验收清单](docs/KamaClaude_改进优化方案.md) 对应的本地演示。模型使用固定脚本，工具、审批、会话和事件回放均在本机运行。请使用 Python 3.12、uv 和 Node.js 22.12+，在仓库根目录执行以下命令。
+
+```powershell
+uv sync --extra web --python 3.12
+npm --prefix ./web ci --ignore-scripts
+npm --prefix ./web run build
+uv run --extra web python -X utf8 -m kama_claude.web
+```
+
+在浏览器打开 [127.0.0.1:8000](http://127.0.0.1:8000)，发送预填的问题。等待审批时刷新，再选择允许或拒绝。回答保存后可以试试三行追问。用隐私窗口可同时验证另一个访客。演示数据保存在 `.kama-demo/`，不需要 API 密钥。按 Ctrl+C 退出。
+
+当前入口限本机使用，未接入公网身份认证和计费。原项目的 CLI/TUI 使用说明保留在下方。
+
+---
+
 我最近在公众号「卡码大模型」上，更新了很多关于 Agent、codex、Claude工作原理的文章。
 
 这些文章目前已经沉淀在卡码笔记上：[https://notes.kamacoder.com](https://notes.kamacoder.com)
