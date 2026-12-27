@@ -16,13 +16,16 @@ type Trace = {
     tool_use_id?: string;
     elapsed_ms?: number;
     decision?: string;
-    task?: { subject: string; status: string };
+    task?: { id: number; subject: string; status: string };
+    input_tokens?: number;
+    output_tokens?: number;
+    error_class?: string;
   };
 };
 type Batch = { events: Trace[]; done: boolean; pending: Pending | null };
 type Request = { client_msg_id: string; content: string };
 const promptText =
-  "请列出任务，阅读 README.md 和 pyproject.toml，说明如何启动项目，并建议补充一条测试。";
+  "请创建一个“分析启动方式”任务，分别读取 README.md 和 pyproject.toml，完成后更新任务状态。用四行说明 Python 最低版本、启动命令、测试命令和一条测试建议。";
 const followText = "把刚才的启动步骤压缩为三行";
 const paths = {
   plus: "M12 5v14M5 12h14",
@@ -74,9 +77,6 @@ function Mark() {
 const errors: Record<string, string> = {
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
   SESSION_BUSY: "已有一轮任务在运行。",
-  ROUND_LIMIT: "本地访客的 5 轮额度已用完，可切换新访客。",
-  SESSION_LIMIT: "会话数量已达上限。",
-  SITE_BUSY: "当前两条任务都在运行，请稍后重试。",
   APPROVAL_EXPIRED: "审批已处理或过期。",
 };
 async function api(url: string, body?: object) {
@@ -87,7 +87,7 @@ async function api(url: string, body?: object) {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Kama-Request": "local",
+            "X-Mini-Request": "local",
           },
           body: JSON.stringify(body),
         }
@@ -108,10 +108,23 @@ function Activity({
   busy: boolean;
   finished: boolean;
 }) {
-  const task = events.filter((e) => e.data.task).at(-1)?.data.task;
+  const tasks = Array.from(
+    new Map(
+      events.flatMap(({ data }) =>
+        data.task ? [[data.task.id, data.task] as const] : [],
+      ),
+    ).values(),
+  );
+  const totalInput = events.reduce((n, e) => n + (e.data.input_tokens ?? 0), 0);
+  const totalOutput = events.reduce(
+    (n, e) => n + (e.data.output_tokens ?? 0),
+    0,
+  );
   const calls = events.filter((e) => e.type === "tool.call_started");
   const names: Record<string, string> = {
     task_create: "创建任务",
+    task_get: "查看任务",
+    task_list: "查看任务清单",
     list_dir: "列出示例目录",
     task_update: "更新任务状态",
     read_file: "读取文件",
@@ -122,21 +135,23 @@ function Activity({
         <Icon i="list" />
         任务清单{" "}
         <small>
-          {task ? (task.status === "completed" ? "1 / 1" : "0 / 1") : "0"}
+          {tasks.length
+            ? `${tasks.filter((t) => t.status === "completed").length} / ${tasks.length}`
+            : "0"}
         </small>
       </h3>
-      {task ? (
-        <div className="task">
-          <b className={task.status}>
-            {task.status === "completed" && <Icon i="check" />}
-          </b>
-          {task.subject}
-        </div>
+      {tasks.length ? (
+        tasks.map((task) => (
+          <div className="task" key={task.id}>
+            <b className={task.status}>
+              {task.status === "completed" && <Icon i="check" />}
+            </b>
+            {task.subject}
+          </div>
+        ))
       ) : (
         <p className="hint">
-          {finished
-            ? "本轮直接使用了对话历史。"
-            : "发送问题后，任务会显示在这里。"}
+          {finished ? "本轮没有创建任务。" : "发送问题后，任务会显示在这里。"}
         </p>
       )}
       <div className="rule" />
@@ -149,11 +164,13 @@ function Activity({
       )}
       <div className="steps">
         {calls.map((e) => {
-          const end = events.find(
-            (f) =>
-              f.data.tool_use_id === e.data.tool_use_id &&
-              ["tool.call_finished", "tool.call_failed"].includes(f.type),
-          );
+          const end = [...events]
+            .reverse()
+            .find(
+              (f) =>
+                f.data.tool_use_id === e.data.tool_use_id &&
+                ["tool.call_finished", "tool.call_failed"].includes(f.type),
+            );
           const failed = end?.type === "tool.call_failed";
           return (
             <div
@@ -167,7 +184,9 @@ function Activity({
               </div>
               <small>
                 {failed
-                  ? "已拒绝"
+                  ? end?.data.error_class === "permission_denied"
+                    ? "已拒绝"
+                    : "失败"
                   : end
                     ? end.data.elapsed_ms + " ms"
                     : busy
@@ -178,6 +197,11 @@ function Activity({
           );
         })}
       </div>
+      {totalInput + totalOutput > 0 && (
+        <div className="usage">
+          本轮 Token · 输入 {totalInput} / 输出 {totalOutput}
+        </div>
+      )}
       <div className="rule" />
       <h3>
         <Icon i="folder" />
@@ -195,6 +219,9 @@ function Activity({
 }
 
 function App() {
+  const [model, setModel] = useState<{ mode: string; model: string } | null>(
+    null,
+  );
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sid, setSid] = useState("");
   const [runs, setRuns] = useState<Run[]>([]);
@@ -213,7 +240,10 @@ function App() {
   const retry = useRef<Request | null>(null);
   const last = runs.at(-1);
   const busy = last?.status === "running";
-  const text = events.map((e) => e.data.token || "").join("");
+  const text = events
+    .slice(events.map((e) => e.type).lastIndexOf("step.started") + 1)
+    .map((e) => e.data.token || "")
+    .join("");
   const denied = events.some((e) => e.type === "permission.denied");
   const notice = (e: unknown) =>
     setError(e instanceof Error ? e.message : "连接失败，请刷新后重试。");
@@ -229,7 +259,7 @@ function App() {
     retry.current = null;
     const h = await api("/sessions/" + id);
     if (selection.current !== id) return;
-    localStorage.setItem("kama.sid", id);
+    localStorage.setItem("mini.sid", id);
     setRuns(h.runs);
     setDraft(h.runs.length ? "" : promptText);
     setSid(id);
@@ -237,6 +267,7 @@ function App() {
   }
   async function init(fresh = false, newChat = false) {
     try {
+      setModel(await api("/model"));
       if (fresh) await api("/guest", {});
       let data;
       try {
@@ -254,7 +285,7 @@ function App() {
       }
       setSessions(list);
       const active = list.find(
-        (s) => s.sid === localStorage.getItem("kama.sid"),
+        (s) => s.sid === localStorage.getItem("mini.sid"),
       );
       await select(!newChat && active ? active.sid : list[0].sid);
     } catch (e) {
@@ -419,7 +450,7 @@ function App() {
       <aside className="rail">
         <div className="brand">
           <Mark />
-          KamaClaude
+          MiniClaude
         </div>
         <button
           className="new"
@@ -447,7 +478,12 @@ function App() {
         <div className="visitor">
           <b>访</b>
           <div>
-            本地访客<small>模拟环境 · 仅本机</small>
+            本地访客
+            <small>
+              {model?.mode === "live"
+                ? "在线模型 · 只读工具"
+                : "离线模拟 · 只读工具"}
+            </small>
           </div>
           <button
             disabled={busy || saving}
@@ -485,10 +521,10 @@ function App() {
             {!runs.length && (
               <div className="intro">
                 <Mark />
-                <h1>一起读懂这个项目</h1>
+                <h1>用 MiniClaude 读懂项目</h1>
                 <p>
-                  从 Ember Notes 的启动方式开始。Agent
-                  会先列出任务，读取依赖文件前会征求你的同意。
+                  从 Ember Notes 的启动方式开始。在执行详情中查看任务，读取
+                  pyproject.toml 前由你确认。
                 </p>
                 <button
                   className="example"
@@ -511,7 +547,7 @@ function App() {
                 <div className="question">{r.question}</div>
                 <h4>
                   <Mark />
-                  KamaClaude{" "}
+                  MiniClaude{" "}
                   <small>
                     {r.status === "committed"
                       ? "已保存"
@@ -560,7 +596,7 @@ function App() {
                     {r.answer ||
                       (r.status === "interrupted"
                         ? "本轮因服务重启而中断，请重新发送。"
-                        : "本轮执行失败，未写入对话上下文。")}
+                        : "本轮未完成，请检查模型配置或网络后重试。")}
                   </p>
                 )}
               </article>
@@ -615,9 +651,13 @@ function App() {
             <div>
               <span>
                 <i />
-                模拟模型
+                {model?.model ?? "连接模型中"}
               </span>
-              <small>固定演示流程 · 不调用外部 API</small>
+              <small>
+                {model?.mode === "live"
+                  ? "问题与示例内容将发送至模型服务"
+                  : "固定演示流程 · 不调用外部 API"}
+              </small>
               <button
                 aria-label="发送"
                 title="发送"

@@ -311,6 +311,7 @@ h4 .mark {
   height: 24px;
 }
 .answer {
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
   line-height: 1.95;
   font-size: 15px;
@@ -389,6 +390,9 @@ footer {
 textarea {
   display: block;
   width: 100%;
+  field-sizing: content;
+  min-height: 3.6em;
+  max-height: 7.2em;
   resize: none;
   line-height: 1.8;
   background: none;
@@ -462,6 +466,19 @@ h3 small,
   border-radius: 5px;
   margin-top: 3px;
   flex-shrink: 0;
+}
+.task + .task {
+  margin-top: 10px;
+}
+.task,
+.step {
+  overflow-wrap: anywhere;
+}
+.usage {
+  margin-top: 18px;
+  color: var(--gray);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .task .completed {
   background: #498265;
@@ -560,8 +577,7 @@ h3 small,
     padding: 4px;
   }
   .rail,
-  .connection,
-  .composer small {
+  .connection {
     display: none;
   }
   .left .rail {
@@ -598,6 +614,14 @@ h3 small,
   }
   .composer > div {
     margin-top: 8px;
+  }
+  .composer small {
+    min-width: 0;
+    line-height: 1.45;
+  }
+  .composer span,
+  .composer button {
+    flex-shrink: 0;
   }
   .approval {
     padding: 14px;

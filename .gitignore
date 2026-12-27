@@ -16,6 +16,7 @@ uv.lock
 .DS_Store
 *.log
 workspace/
+/.mini-demo/
 /.kama-demo/
 /web/node_modules/
 /web/.vite/

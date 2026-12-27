@@ -1,0 +1,70 @@
+name: miniclaude-local
+
+x-python: &python
+  image: miniclaude-runtime:local
+  build:
+    context: .
+    target: runtime
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  core:
+    <<: *python
+    command: [core]
+    secrets: [model_env]
+    volumes:
+      - data:/data
+      - rpc:/run/mini
+    networks: [internal, model]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',17437),2).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  gateway:
+    <<: *python
+    command: [gateway]
+    depends_on:
+      core:
+        condition: service_healthy
+    volumes:
+      - rpc:/run/mini:ro
+    networks: [internal, web]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/model',timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [web]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/model"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+networks:
+  internal:
+    internal: true
+  model: {}
+  web: {}
+volumes:
+  data: {}
+  rpc: {}
+secrets:
+  model_env:
+    file: ./.env

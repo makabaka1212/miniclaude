@@ -8,14 +8,14 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from kama_claude.core.bus.events import LlmTokenEvent, SessionCreatedEvent
-from kama_claude.core.config import KamaConfig
-from kama_claude.core.events.bus import EventBus
-from kama_claude.core.events.writer import EventWriter
-from kama_claude.core.llm.types import LlmResponse
-from kama_claude.core.runner import AgentRunner
-from kama_claude.core.session import SessionManager, SessionStore
-from kama_claude.core.task.manager import TaskManager
+from mini_claude.core.bus.events import LlmTokenEvent, SessionCreatedEvent
+from mini_claude.core.config import MiniConfig
+from mini_claude.core.events.bus import EventBus
+from mini_claude.core.events.writer import EventWriter
+from mini_claude.core.llm.types import LlmResponse
+from mini_claude.core.runner import AgentRunner
+from mini_claude.core.session import SessionManager, SessionStore
+from mini_claude.core.task.manager import TaskManager
 
 
 # 用可辨认的运行标记构造模拟流式事件
@@ -93,7 +93,7 @@ async def test_concurrent_sessions(tmp_path: Path) -> None:
         async def collect(event: BaseModel) -> None:
             events.append(getattr(event, "run_id", ""))
 
-        return AgentRunner(KamaConfig(), bus=bus, provider=Provider(), extra_handlers=[collect])
+        return AgentRunner(MiniConfig(), bus=bus, provider=Provider(), extra_handlers=[collect])
 
     store = SessionStore(tmp_path)
     manager = SessionManager(store, factory, bus)
@@ -134,7 +134,7 @@ async def test_aborted_runner_cleanup(tmp_path: Path, cancel: bool) -> None:
             raise RuntimeError("test")
 
     runner = AgentRunner(
-        KamaConfig(), bus=bus, provider=Block(), runs_dir=tmp_path, extra_handlers=[observe]
+        MiniConfig(), bus=bus, provider=Block(), runs_dir=tmp_path, extra_handlers=[observe]
     )
     task = asyncio.create_task(runner.run("demo"))
     if cancel:
@@ -148,7 +148,7 @@ async def test_aborted_runner_cleanup(tmp_path: Path, cancel: bool) -> None:
 # 功能：显式空工具白名单拒绝所有工具，省略时保留本地默认值
 # 设计：同时检查模型工具定义和按名称查找，防止隐藏定义后仍可以执行
 def test_empty_allowlist(tmp_path: Path) -> None:
-    runner = AgentRunner(KamaConfig())
+    runner = AgentRunner(MiniConfig())
     manager = TaskManager(tmp_path)
     empty = runner._build_registry(manager, tool_whitelist=[])
     assert empty.tool_schemas() == []

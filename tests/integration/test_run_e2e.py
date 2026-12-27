@@ -1,11 +1,9 @@
 """
 End-to-end integration test for the S1 agent pipeline.
 
-Requires a real ANTHROPIC_API_KEY — skipped automatically when absent.
+Requires MINI_TEST_LIVE=1 and a real ANTHROPIC_API_KEY.
 Run explicitly:
-    uv run pytest tests/integration/test_run_e2e.py -v
-Or with the marker:
-    uv run pytest -m integration -v
+    MINI_TEST_LIVE=1 uv run pytest tests/integration/test_run_e2e.py -v
 """
 from __future__ import annotations
 
@@ -14,18 +12,16 @@ import os
 from pathlib import Path
 
 import pytest
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
-from kama_claude.core.config import KamaConfig
-from kama_claude.core.runner import AgentRunner
-
-# Load project .env so ANTHROPIC_API_KEY is available without going through get_config()
-load_dotenv(Path(__file__).parent.parent.parent / ".env", override=False)
+from mini_claude.core.config import get_config
+from mini_claude.core.runner import AgentRunner
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture()
+# 在临时目录中创建只供本次验证读取的样例
 def sample_file(tmp_path: Path) -> Path:
     f = tmp_path / "sample.txt"
     f.write_text(
@@ -35,18 +31,25 @@ def sample_file(tmp_path: Path) -> Path:
     return f
 
 
-# 功能：验证完整的端到端 agent 链路：调用真实 LLM → 执行 read_file → 成功完成并写入 events.jsonl
-# 设计：使用真实 ANTHROPIC_API_KEY 和真实文件，goal 中指定一个具体的数字（7391）以便断言 LLM 确实读了文件；
-#       通过 events.jsonl 的事件序列断言每个关键阶段都被记录，而非只检查 stdout，因为 events.jsonl 是 S1 的核心验收产物
+@pytest.mark.skipif(os.environ.get("MINI_TEST_LIVE") != "1", reason="需显式开启真实 API 验证")
+# 功能：验证终端 Agent 使用已配置模型读取真实样例，并在事件记录中保存结果
+# 设计：限制为只读工具并隔离个人上下文，核对模型能否找回问题中未提供的数字
 async def test_run_e2e_reads_file_and_succeeds(
     sample_file: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    for name, value in dotenv_values(env_path, interpolate=False).items():
+        if value and name not in os.environ and (
+            name in {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"} or name.endswith("_LLM_DEFAULT_MODEL")
+        ):
+            monkeypatch.setenv(name, value)
     if not os.environ.get("ANTHROPIC_API_KEY"):
         pytest.skip("ANTHROPIC_API_KEY not set")
 
-    # ReadFileTool resolves paths relative to CWD — point it at tmp_path
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
     goal = (
@@ -55,11 +58,12 @@ async def test_run_e2e_reads_file_and_succeeds(
     )
     runs_dir = tmp_path / "runs"
 
-    config = KamaConfig()
+    config = get_config()
     config.agent.max_steps = 5
 
     runner = AgentRunner(config, runs_dir=runs_dir)
-    await runner.run(goal)
+    outcome = await runner.run_and_capture(goal, tool_whitelist=["read_file"])
+    assert "7391" in outcome.result
 
     # ── events.jsonl must exist ──────────────────────────────────────────────
     jsonl_files = list(runs_dir.rglob("events.jsonl"))

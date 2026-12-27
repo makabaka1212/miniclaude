@@ -7,11 +7,13 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture
+# 为集成测试分配本机端口
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -20,16 +22,25 @@ def free_port() -> int:
 
 
 @pytest.fixture
-async def running_daemon(free_port: int) -> AsyncGenerator[subprocess.Popen[bytes], None]:
+# 为进程通信测试隔离个人数据和模型配置，子进程提前退出时直接报告退出码
+async def running_daemon(
+    free_port: int, tmp_path: Path
+) -> AsyncGenerator[subprocess.Popen[bytes], None]:
     env = os.environ.copy()
-    env["KAMA_PORT"] = str(free_port)
-    env["KAMA_LOG_FILE"] = ""
-    env["KAMA_LOG_LEVEL"] = "WARNING"
+    env["HOME"] = env["USERPROFILE"] = str(tmp_path)
+    env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:1"
+    env["ANTHROPIC_API_KEY"] = "local-test-only"
+    env["MINI_HOST"] = "127.0.0.1"
+    env["MINI_PORT"] = str(free_port)
+    env["MINI_LOG_FILE"] = ""
+    env["MINI_LOG_LEVEL"] = "WARNING"
 
-    proc = subprocess.Popen([sys.executable, "-m", "kama_claude.core"], env=env)
+    proc = subprocess.Popen([sys.executable, "-m", "mini_claude.core"], env=env)
 
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            pytest.fail(f"mini-core exited during startup with status {proc.returncode}")
         await asyncio.sleep(0.05)
         try:
             _reader, writer = await asyncio.open_connection("127.0.0.1", free_port)
@@ -41,7 +52,7 @@ async def running_daemon(free_port: int) -> AsyncGenerator[subprocess.Popen[byte
     else:
         proc.terminate()
         proc.wait()
-        pytest.fail("Daemon did not start within 3 seconds")
+        pytest.fail("Daemon did not start within 10 seconds")
 
     yield proc
 

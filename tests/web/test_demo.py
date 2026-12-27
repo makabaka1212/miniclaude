@@ -10,13 +10,13 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
-from kama_claude.core.bus.envelope import HandlerError
-from kama_claude.core.task.manager import TaskManager
-from kama_claude.web.app import COOKIE, ORIGIN, create_app
-from kama_claude.web.demo import DemoRead, demo_tools
-from kama_claude.web.store import DemoStore
+from mini_claude.core.bus.envelope import HandlerError
+from mini_claude.core.task.manager import TaskManager
+from mini_claude.web.app import COOKIE, ORIGIN, create_app
+from mini_claude.web.demo import DemoRead, demo_tools
+from mini_claude.web.store import DemoStore
 
-HEADERS = {"Origin": ORIGIN, "X-Kama-Request": "local"}
+HEADERS = {"Origin": ORIGIN, "X-Mini-Request": "local"}
 WS = ORIGIN.replace("http://", "ws://")
 MSG = {"content": "如何启动？", "client_msg_id": "one"}
 
@@ -134,11 +134,10 @@ def test_timeout_and_restart(tmp_path: Path, free_port: int) -> None:
     assert store.check_run(owner, failed) == "interrupted"
     assert store.check_run(owner, rid) == "committed"
     assert store.reserve(owner, sid, "new", "待中断") == (failed, False)
-    for n in range(3):
+    for n in range(6):
         run, _ = store.reserve(owner, sid, str(n), "test")
         store.finish(run, "failed")
-    with pytest.raises(HandlerError, match="ROUND_LIMIT"):
-        store.reserve(owner, sid, "limit", "test")
+    assert len(store.history(owner, sid)) == 8
     store.db.close()
 
 
@@ -182,24 +181,17 @@ def test_commit_is_atomic(tmp_path: Path) -> None:
     store.db.close()
 
 
-# 功能：过期凭证失效、全站并发限额和跨会话占位独立生效
-# 设计：使用三个独立访客，先占满再释放，验证拒绝的请求没有计入运行记录
-def test_quota_and_expiry(tmp_path: Path) -> None:
+# 功能：过期凭证无法查询原会话，同一访客的不同会话可独立运行
+# 设计：分别登记两个运行，再使同一个 cookie 过期，校验身份和并发边界
+def test_independent_sessions_and_expiry(tmp_path: Path) -> None:
     store = DemoStore(tmp_path)
-    tokens = [store.guest() for _ in range(3)]
-    owners = [store.owner(token) for token in tokens]
-    sessions = [store.create(owner) for owner in owners]
-    a, _ = store.reserve(owners[0], sessions[0], "a", "first")
-    with pytest.raises(HandlerError, match="SESSION_BUSY"):
-        store.reserve(owners[0], store.create(owners[0]), "aa", "second")
-    store.reserve(owners[1], sessions[1], "b", "second")
-    with pytest.raises(HandlerError, match="SITE_BUSY"):
-        store.reserve(owners[2], sessions[2], "c", "third")
-    assert not store.history(owners[2], sessions[2])
-    store.finish(a, "failed")
-    assert store.reserve(owners[2], sessions[2], "c", "third")[1]
+    token = store.guest()
+    owner = store.owner(token)
+    a, b = store.create(owner), store.create(owner)
+    assert store.reserve(owner, a, "first", "question")[1]
+    assert store.reserve(owner, b, "first", "question")[1]
     with store.db:
-        store.db.execute("UPDATE guests SET expires=0 WHERE owner=?", (owners[2],))
+        store.db.execute("UPDATE guests SET expires=0 WHERE owner=?", (owner,))
     with pytest.raises(HandlerError, match="LOGIN_REQUIRED"):
-        store.owner(tokens[2])
+        store.owner(token)
     store.db.close()
