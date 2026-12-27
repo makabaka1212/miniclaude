@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from kama_claude.core.bus.events import RunFinishedEvent, RunStartedEvent
 from kama_claude.core.compact.compactor import Compactor
@@ -49,6 +52,7 @@ class RunOutcome:
     status: str
     result: str
     reason: str | None
+    messages: list[dict[str, Any]] = field(default_factory=list)
 
 
 class AgentRunner:
@@ -64,7 +68,11 @@ class AgentRunner:
         trace: TraceWriter | None = None,
         permission_manager: PermissionManager | None = None,
         mcp_manager: McpServerManager | None = None,
+        isolated_tools: Callable[[TaskManager], ToolRegistry] | None = None,
     ) -> None:
+        if isolated_tools is not None and (provider is None or permission_manager is None):
+            raise ValueError("isolated runs require an explicit provider and permission manager")
+        self._isolated_tools = isolated_tools
         self._config = config
         self._bus = bus
         self._provider = provider
@@ -90,7 +98,11 @@ class AgentRunner:
         session_id: str = "",
         tool_whitelist: list[str] | None = None,
     ) -> ToolRegistry:
-        allowed: set[str] | None = set(tool_whitelist) if tool_whitelist else None
+        allowed = set(tool_whitelist) if tool_whitelist is not None else None
+        if self._isolated_tools is not None:
+            if allowed is not None:
+                raise ValueError("isolated tool set is fixed by the server")
+            return self._isolated_tools(task_manager)
 
         def _ok(name: str) -> bool:
             return allowed is None or name in allowed
@@ -149,26 +161,31 @@ class AgentRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        prior_messages: list[dict[str, Any]] | None = None,
     ) -> RunOutcome:
         run_id = run_id or new_run_id()
+        if self._isolated_tools is not None and (session is not None or store is not None):
+            raise ValueError("isolated runs cannot use the local session store")
+        if prior_messages is not None and self._isolated_tools is None:
+            raise ValueError("prior_messages requires isolated mode")
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
             history = store.read_messages(session.id)
             notes = store.read_notes(session.id)
         else:
             run_path = self._runs_dir / run_id
-            history = [{"role": "user", "content": goal}]
+            history = [*(prior_messages or []), {"role": "user", "content": goal}]
             notes = ""
         run_path.mkdir(parents=True, exist_ok=True)
 
-        global_ctx = load_context_file(Path("~/.kama/context.md").expanduser())
-        project_ctx = load_context_file(Path(".kama/context.md"))
+        global_ctx = project_ctx = ""
+        if self._isolated_tools is None:
+            global_ctx = load_context_file(Path("~/.kama/context.md").expanduser())
+            project_ctx = load_context_file(Path(".kama/context.md"))
 
         task_manager = TaskManager(run_path / ".tasks")
 
         bus = self._bus if self._bus is not None else EventBus()
-        for h in self._extra_handlers:
-            bus.subscribe(h)
 
         context = ExecutionContext(
             run_id=run_id,
@@ -182,8 +199,11 @@ class AgentRunner:
         )
         prefill_len = len(history)
 
-        async with EventWriter(run_path / "events.jsonl") as writer:
-            writer.subscribe(bus)
+        async with AsyncExitStack() as stack:
+            for handler in self._extra_handlers:
+                stack.callback(bus.subscribe(handler, run_id=run_id))
+            writer = await stack.enter_async_context(EventWriter(run_path / "events.jsonl"))
+            writer.subscribe(bus, run_id=run_id)
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
 
             cancelled = False
@@ -223,7 +243,7 @@ class AgentRunner:
                 loop = AgentLoop(
                     provider, registry, bus,
                     permission_manager=self._permission_manager,
-                    compactor=compactor,
+                    compactor=compactor if self._isolated_tools is None else None,
                     compact_threshold=self._config.compaction.auto_threshold,
                     session_id=session_id_str,
                 )
@@ -259,4 +279,5 @@ class AgentRunner:
             status=context.status,
             result=context.result,
             reason=context.reason,
+            messages=context.messages[prefill_len:] if self._isolated_tools is not None else [],
         )

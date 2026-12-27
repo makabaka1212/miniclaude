@@ -6,15 +6,17 @@ from typing import IO
 
 from pydantic import BaseModel
 
-from kama_claude.core.events.bus import EventBus
+from kama_claude.core.events.bus import EventBus, Unsubscribe
 
 logger = logging.getLogger(__name__)
 
 
 class EventWriter:
+    # 跟踪记录器持有的所有订阅，退出上下文时统一释放
     def __init__(self, path: Path) -> None:
         self._path = path
         self._file: IO[str] | None = None
+        self._subscriptions: list[Unsubscribe] = []
 
     # 打开事件文件（追加模式），供 async with 使用
     async def __aenter__(self) -> EventWriter:
@@ -24,6 +26,9 @@ class EventWriter:
 
     # 关闭事件文件
     async def __aexit__(self, *args: object) -> None:
+        for unsubscribe in self._subscriptions:
+            unsubscribe()
+        self._subscriptions.clear()
         if self._file is not None:
             self._file.close()
             self._file = None
@@ -38,6 +43,8 @@ class EventWriter:
         except (OSError, ValueError) as e:
             logger.error("EventWriter: failed to write event: %s", e)
 
-    # 将 handle 注册为 bus 的订阅者
-    def subscribe(self, bus: EventBus) -> None:
-        bus.subscribe(self.handle)
+    # 将订阅生命周期绑定到文件，允许调用方提前退订
+    def subscribe(self, bus: EventBus, *, run_id: str | None = None) -> Unsubscribe:
+        unsubscribe = bus.subscribe(self.handle, run_id=run_id)
+        self._subscriptions.append(unsubscribe)
+        return unsubscribe
