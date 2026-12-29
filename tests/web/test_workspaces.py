@@ -91,3 +91,27 @@ async def test_workspace_failure_and_limits(tmp_path: Path) -> None:
     assert (await DemoRead(project).invoke({"path": "linked"})).is_error
     assert "linked" not in str(project.view())
     store.db.close()
+
+
+# 功能：旧库首次启动补齐示例工作区，后续启动保留该会话自己的文件
+# 设计：构造上一版会话表，连续启动两次并在中间改变副本，以排除重复初始化
+def test_upgrade_existing_session(tmp_path: Path) -> None:
+    db = sqlite3.connect(tmp_path / "demo.sqlite3")
+    db.executescript(
+        """CREATE TABLE guests(owner TEXT PRIMARY KEY, expires REAL NOT NULL);
+           CREATE TABLE sessions(sid TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES guests,
+               title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL);
+           INSERT INTO guests VALUES('visitor',9999999999);"""
+    )
+    sid = "a" * 32
+    with db:
+        db.execute("INSERT INTO sessions VALUES(?, 'visitor', 'old', 1)", (sid,))
+    db.close()
+    store = DemoStore(tmp_path)
+    workspace = store.check_session("visitor", sid)
+    assert workspace.view("README.md")["content"] == EMBER["README.md"]
+    (workspace.root / "README.md").write_text("current", encoding="utf-8")
+    store.db.close()
+    store = DemoStore(tmp_path)
+    assert store.check_session("visitor", sid).view("README.md")["content"] == "current"
+    store.db.close()

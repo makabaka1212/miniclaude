@@ -142,6 +142,10 @@ nav span {
 .chosen svg {
   color: var(--accent);
 }
+.pending-label {
+  color: #ac5418;
+  white-space: nowrap;
+}
 .visitor {
   display: flex;
   align-items: center;
@@ -280,9 +284,15 @@ h1 {
 .example small {
   margin-top: 2px;
 }
-.example + .example { margin-top: 12px; }
-.privacy { display: block; margin-top: 22px; }
-.files .source, .parent {
+.example + .example {
+  margin-top: 12px;
+}
+.privacy {
+  display: block;
+  margin-top: 22px;
+}
+.files .source,
+.parent {
   justify-content: flex-start;
   width: 100%;
   padding: 5px 8px;
@@ -290,8 +300,14 @@ h1 {
   text-align: left;
   overflow-wrap: anywhere;
 }
-.files h3 button { margin-left: auto; color: var(--gray); font-size: 12px; }
-.parent { color: var(--accent); }
+.files h3 button {
+  margin-left: auto;
+  color: var(--gray);
+  font-size: 12px;
+}
+.parent {
+  color: var(--accent);
+}
 dialog {
   width: min(740px, 92vw);
   max-height: 82dvh;
@@ -301,11 +317,22 @@ dialog {
   color: inherit;
   box-shadow: 0 25px 80px #14191223;
 }
-dialog::backdrop { background: #191b1959; }
-.file-head { display: flex; justify-content: space-between; gap: 16px; overflow-wrap: anywhere; }
-.file-head button { padding: 5px; }
+dialog::backdrop {
+  background: #191b1959;
+}
+.file-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.file-head button {
+  padding: 5px;
+}
 pre {
-  font: 13px/1.65 Consolas, monospace;
+  font:
+    13px/1.65 Consolas,
+    monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   background: #f5f6f3;
@@ -372,12 +399,23 @@ em {
 }
 .approval > div {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
-.approval:focus-within { outline: 2px solid #c24b2b; outline-offset: 2px; }
-.approval small { display: block; margin-top: 10px; }
-.approval kbd { font: 12px Consolas, monospace; opacity: .85; }
+.approval:focus-within {
+  outline: 2px solid #c24b2b;
+  outline-offset: 2px;
+}
+.approval small {
+  display: block;
+  margin-top: 10px;
+}
+.approval kbd {
+  font:
+    12px Consolas,
+    monospace;
+  opacity: 0.85;
+}
 .approval button {
   justify-content: space-between;
   padding: 9px 12px;
@@ -469,7 +507,102 @@ textarea {
   overflow-y: auto;
 }
 .activity .caption {
-  margin: 0 0 30px;
+  margin: 0 0 14px;
+}
+.turn-select {
+  display: block;
+  flex-shrink: 0;
+  width: 100%;
+  padding: 9px;
+  margin-bottom: 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: inherit;
+  background: white;
+}
+.activity .usage {
+  margin: 0 0 20px;
+}
+.review {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--gray);
+  padding: 5px;
+}
+.review[aria-pressed="true"] {
+  color: var(--accent);
+}
+.tool-card {
+  background: #fcfcfa;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 7px 0;
+  overflow-wrap: anywhere;
+}
+.tool-card[open] {
+  background: white;
+  border-color: #d0d5ca;
+}
+.tool-card summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 13px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.tool-card summary::before {
+  content: "›";
+  color: var(--gray);
+  font-size: 17px;
+}
+.tool-card[open] summary::before {
+  transform: rotate(90deg);
+}
+.tool-card small {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.tool-card.ok summary small {
+  color: #397451;
+}
+.tool-card.fail {
+  background: #fff6ef;
+  border-color: #edd6c6;
+}
+.tool-card.fail small {
+  color: #a14122;
+}
+.tool-card code {
+  margin-left: 6px;
+  font-size: 12px;
+  color: #616965;
+}
+.tool-card code,
+.step span,
+.files .source {
+  font-family: Consolas, "Microsoft YaHei", monospace;
+}
+.tool-body {
+  padding: 6px 15px 5px;
+}
+.tool-body pre {
+  max-height: 300px;
+  overflow: auto;
+}
+.tool-body p {
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.latest {
+  display: flex;
+  margin: -4px auto 10px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: white;
+  color: var(--accent);
+  font-size: 12px;
 }
 .activity h3 {
   font-size: 14px;
@@ -530,6 +663,8 @@ h3 small,
 .task .completed {
   background: #498265;
   border: 0;
+  color: white;
+  font-size: 11px;
 }
 .task svg {
   width: 15px;
@@ -539,6 +674,13 @@ h3 small,
 .step {
   position: relative;
   padding-bottom: 14px;
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  border-radius: 4px;
+}
+.step:hover div {
+  color: var(--accent);
 }
 .step:last-child {
   padding: 0;
@@ -585,6 +727,11 @@ h3 small,
 }
 .source svg:nth-of-type(2) {
   width: 14px;
+}
+@media (max-width: 540px) {
+  .approval > div {
+    grid-template-columns: 1fr;
+  }
 }
 @media (max-width: 1060px) {
   .workspace {

@@ -1,0 +1,283 @@
+export type Trace = {
+  run_id: string;
+  seq: number;
+  type: string;
+  data: {
+    token?: string;
+    path?: string;
+    summary?: string;
+    arguments?: string;
+    arguments_truncated?: boolean;
+    result?: string;
+    truncated?: boolean;
+    tool_name?: string;
+    tool_use_id?: string;
+    elapsed_ms?: number;
+    decision?: string;
+    task?: { id: number; subject: string; status: string };
+    error_class?: string;
+  };
+};
+
+type Call = {
+  start: Trace;
+  end?: Trace;
+  decision?: string;
+  text: string;
+};
+const labels: Record<string, string> = {
+  task_create: "创建任务",
+  task_get: "查看任务",
+  task_list: "查看任务清单",
+  task_update: "更新任务",
+  list_dir: "列出目录",
+  read_file: "读取文件",
+  check_project: "检查项目配置",
+};
+const rules: Record<string, string> = {
+  allow_once: "仅允许本次",
+  deny_once: "仅拒绝本次",
+  always_allow: "本会话始终允许",
+  always_deny: "本会话始终拒绝",
+  session_allow: "沿用会话允许",
+  session_deny: "沿用会话拒绝",
+  timeout: "审批超时",
+};
+const failures: Record<string, string> = {
+  permission_denied: "已拒绝",
+  timeout: "工具执行超时",
+  invalid_path: "路径类型不符",
+  not_found: "路径不存在或不可访问",
+  invalid_config: "项目配置无法核验",
+  schema_error: "工具参数无效",
+  rate_limited: "工具调用受限",
+};
+
+// 一轮内按调用编号配对。保留工具前的文本，末段由持久化回答校准。
+export function timeline(events: Trace[]) {
+  const calls = new Map<string, Call>();
+  const tasks = new Map<number, NonNullable<Trace["data"]["task"]>>();
+  let text = "";
+  for (const event of events) {
+    const { data, type } = event;
+    if (type === "llm.token") text += data.token || "";
+    if (data.task) tasks.set(data.task.id, data.task);
+    const id = data.tool_use_id;
+    if (!id) continue;
+    if (type === "tool.call_started" && !calls.has(id)) {
+      calls.set(id, { start: event, text });
+      text = "";
+    }
+    const call = calls.get(id);
+    if (!call) continue;
+    if (data.decision) call.decision = data.decision;
+    if (type === "tool.call_finished" || type === "tool.call_failed")
+      call.end = event;
+  }
+  return { calls: [...calls.values()], tasks: [...tasks.values()], text };
+}
+
+function info(call: Call, busy: boolean) {
+  const { start, end, decision } = call;
+  const name = start.data.tool_name || "unknown";
+  const failed = end?.type === "tool.call_failed";
+  const status = failed
+    ? decision === "timeout"
+      ? "审批超时"
+      : failures[end.data.error_class || ""] || "执行失败"
+    : end
+      ? "完成"
+      : busy
+        ? "进行中"
+        : "已中断";
+  return {
+    id: "call-" + start.run_id + "-" + start.seq,
+    name,
+    label: labels[name] || "未知工具",
+    failed,
+    status,
+    summary: [start.data.path, end?.data.summary].filter(Boolean).join(" · "),
+    state: failed ? "fail" : end ? "ok" : "",
+  };
+}
+
+export function ToolCards({
+  events,
+  busy,
+}: {
+  events: Trace[];
+  busy: boolean;
+}) {
+  return timeline(events).calls.map((call) => {
+    const { name, label, failed, status, summary, state, id } = info(
+      call,
+      busy,
+    );
+    const { start, end, decision } = call;
+    return (
+      <div key={id}>
+        {call.text && <p className="answer">{call.text}</p>}
+        <details id={id} className={"tool-card " + state}>
+          <summary>
+            <span>
+              {label} {summary && <code>{summary}</code>}
+            </span>
+            <small>
+              {status}
+              {end && " · " + end.data.elapsed_ms + " ms"}
+            </small>
+          </summary>
+          <div className="tool-body">
+            <small>
+              {name} · 参数{start.data.arguments_truncated && "（已截断）"}
+            </small>
+            <pre>{start.data.arguments ?? "旧记录未保存参数"}</pre>
+            {decision && <p>{rules[decision] || "已处理"}</p>}
+            {end && !failed && (
+              <>
+                <small>工具输出{end.data.truncated && "（已截断）"}</small>
+                <pre>
+                  {end.data.result === ""
+                    ? "（空）"
+                    : (end.data.result ?? "旧记录未保存输出")}
+                </pre>
+              </>
+            )}
+          </div>
+        </details>
+      </div>
+    );
+  });
+}
+
+export function Activity({
+  events,
+  busy,
+  jump,
+}: {
+  events: Trace[];
+  busy: boolean;
+  jump: (id: string) => void;
+}) {
+  const { calls, tasks } = timeline(events);
+  return (
+    <>
+      <h3>
+        任务清单{" "}
+        <small>
+          {tasks.filter((t) => t.status === "completed").length} /{" "}
+          {tasks.length}
+        </small>
+      </h3>
+      {!tasks.length && <p className="hint">暂无任务</p>}
+      {tasks.map((task) => (
+        <div className="task" key={task.id}>
+          <b className={task.status}>{task.status === "completed" && "✓"}</b>
+          {task.subject}
+        </div>
+      ))}
+      <div className="rule" />
+      <h3>
+        执行时间线 <small>{calls.length} 次调用</small>
+      </h3>
+      {!calls.length && <p className="hint">暂无工具调用</p>}
+      <div className="steps">
+        {calls.map((call) => {
+          const { id, state, label, name, status, summary } = info(call, busy);
+          return (
+            <button
+              key={id}
+              className={"step " + state}
+              onClick={() => jump(id)}
+            >
+              <b />
+              <div>
+                {label}
+                <span>{summary || name}</span>
+              </div>
+              <small>{status}</small>
+            </button>
+          );
+        })}
+      </div>
+      <div className="rule" />
+    </>
+  );
+}
+
+export function terminal(events: Trace[]) {
+  return ["run.committed", "run.failed", "run.interrupted"].includes(
+    events.at(-1)?.type ?? "",
+  );
+}
+
+// 历史与实时订阅共用连续游标，断档时只保留已确认的前缀。
+export function subscribe<T extends { events: Trace[]; done: boolean }>(
+  rid: string,
+  prior: Trace[],
+  receive: (events: Trace[], batch: T) => void,
+  link: (status: string) => void,
+  finished: () => Promise<void>,
+) {
+  let events = prior;
+  let cursor = prior.at(-1)?.seq ?? 0;
+  let disposed = false;
+  let timer = 0;
+  let socket: WebSocket;
+  function reconnect() {
+    if (disposed || timer) return;
+    link("正在重连");
+    timer = window.setTimeout(open, 1000);
+  }
+  function open() {
+    if (disposed) return;
+    timer = 0;
+    const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    socket = new WebSocket(
+      scheme + location.host + "/ws/runs/" + rid + "?after=" + cursor,
+    );
+    let closed = false;
+    socket.onopen = () => {
+      if (!disposed) link("已连接");
+    };
+    socket.onmessage = (message) => {
+      if (disposed || closed) return;
+      const batch: T = JSON.parse(message.data);
+      const fresh: Trace[] = [];
+      let gap = false;
+      for (const e of batch.events) {
+        if (e.run_id !== rid || e.seq <= cursor) continue;
+        if (e.seq !== cursor + 1) {
+          gap = true;
+          break;
+        }
+        fresh.push(e);
+        cursor = e.seq;
+      }
+      events = events.concat(fresh);
+      if (gap || (batch.done && !terminal(events))) {
+        closed = true;
+        socket.close();
+        reconnect();
+        return;
+      }
+      receive(events, batch);
+      if (batch.done && terminal(events)) {
+        closed = true;
+        void finished().catch(reconnect);
+      }
+    };
+    socket.onclose = (event) => {
+      if (disposed || closed) return;
+      closed = true;
+      if (event.code === 1008) link("凭证失效");
+      else reconnect();
+    };
+  }
+  open();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+    socket.close();
+  };
+}

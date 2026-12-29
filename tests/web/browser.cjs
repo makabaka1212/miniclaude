@@ -34,7 +34,7 @@ with socket.socket() as rpc, socket.socket() as web:
     web.bind(("127.0.0.1", 0))
     port = rpc.getsockname()[1]
     rpc.close()
-    app = create_app(Path(sys.argv[1]), origin=sys.argv[2], mode="mock", port=port, delay=0.01)
+    app = create_app(Path(sys.argv[1]), origin=sys.argv[2], mode="mock", port=port, delay=0.035)
     asyncio.run(serve(app, web))
 `;
 
@@ -48,23 +48,47 @@ async function main() {
   try {
     const config = path.join(root, "openssl.cnf");
     fs.writeFileSync(config, "[req]\ndistinguished_name=dn\n[dn]\n");
-    execFileSync("openssl", [
-      "req", "-config", config, "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-      "-subj", "/CN=" + domain, "-addext", "subjectAltName=DNS:" + domain,
-      "-keyout", key, "-out", cert,
-    ], { windowsHide: true, stdio: "pipe" });
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-config",
+        config,
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=" + domain,
+        "-addext",
+        "subjectAltName=DNS:" + domain,
+        "-keyout",
+        key,
+        "-out",
+        cert,
+      ],
+      { windowsHide: true, stdio: "pipe" },
+    );
     let upstream;
-    proxy = tls.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (socket) => {
-      const target = net.connect(upstream, host);
-      connections.add(socket);
-      socket.once("close", () => { connections.delete(socket); target.destroy(); });
-      socket.on("error", () => target.destroy());
-      target.on("error", (error) => {
-        if (error.code !== "ECONNRESET") console.error(error.message);
-        socket.destroy();
-      });
-      socket.pipe(target).pipe(socket);
-    });
+    proxy = tls.createServer(
+      { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+      (socket) => {
+        const target = net.connect(upstream, host);
+        connections.add(socket);
+        socket.once("close", () => {
+          connections.delete(socket);
+          target.destroy();
+        });
+        socket.on("error", () => target.destroy());
+        target.on("error", (error) => {
+          if (error.code !== "ECONNRESET") console.error(error.message);
+          socket.destroy();
+        });
+        socket.pipe(target).pipe(socket);
+      },
+    );
     proxy.listen(0, host);
     await once(proxy, "listening");
     const origin = "https://" + domain + ":" + proxy.address().port;
@@ -75,29 +99,39 @@ async function main() {
     });
     const [port] = await Promise.race([
       once(gateway.stdout, "data"),
-      once(gateway, "exit").then(() => { throw Error("gateway startup failed"); }),
+      once(gateway, "exit").then(() => {
+        throw Error("gateway startup failed");
+      }),
     ]);
     upstream = Number(port.toString().trim());
     browser = await chromium.launch({
       executablePath: process.env.CHROMIUM_PATH || undefined,
-      args: ["--no-proxy-server", "--host-resolver-rules=MAP " + domain + " " + host],
+      args: [
+        "--no-proxy-server",
+        "--host-resolver-rules=MAP " + domain + " " + host,
+      ],
     });
-    const pages = await Promise.all([1, 2].map(async () => {
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      const page = await context.newPage();
-      page.setDefaultTimeout(12000);
-      page.on("pageerror", (error) => console.error(error.message));
-      await page.goto(origin);
-      await page.getByText("已连接", { exact: true }).waitFor();
-      assert.equal(await page.locator("article").count(), 0);
-      assert.equal(await page.evaluate(() => document.cookie), "");
-      assert.equal(await page.locator("nav button").count(), 0);
-      await page.getByRole("button", { name: /修复示例项目/ }).click();
-      await page.locator("textarea:enabled").waitFor();
-      assert.match(await page.locator("textarea").inputValue(), /Ember Notes/);
-      assert.equal(await page.locator("article").count(), 0);
-      return page;
-    }));
+    const pages = await Promise.all(
+      [1, 2].map(async () => {
+        const context = await browser.newContext({ ignoreHTTPSErrors: true });
+        const page = await context.newPage();
+        page.setDefaultTimeout(12000);
+        page.on("pageerror", (error) => console.error(error.message));
+        await page.goto(origin);
+        await page.getByText("已连接", { exact: true }).waitFor();
+        assert.equal(await page.locator("article").count(), 0);
+        assert.equal(await page.evaluate(() => document.cookie), "");
+        assert.equal(await page.locator("nav button").count(), 0);
+        await page.getByRole("button", { name: /修复示例项目/ }).click();
+        await page.locator("textarea:enabled").waitFor();
+        assert.match(
+          await page.locator("textarea").inputValue(),
+          /Ember Notes/,
+        );
+        assert.equal(await page.locator("article").count(), 0);
+        return page;
+      }),
+    );
     await verify(...pages, () => {
       for (const socket of connections) socket.destroy();
     });
@@ -110,7 +144,10 @@ async function main() {
       gateway.kill();
       await once(gateway, "exit");
     }
-    if (path.dirname(root) === os.tmpdir() && path.basename(root).startsWith("mini-browser-")) {
+    if (
+      path.dirname(root) === os.tmpdir() &&
+      path.basename(root).startsWith("mini-browser-")
+    ) {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
   }
@@ -120,7 +157,8 @@ async function main() {
 async function verify(a, b, disconnect) {
   const sockets = [];
   a.on("websocket", (socket) => sockets.push(socket.url()));
-  const send = (page) => page.getByRole("button", { name: "发送", exact: true }).click();
+  const send = (page) =>
+    page.getByRole("button", { name: "发送", exact: true }).click();
   const allow = a.getByRole("button", { name: "仅允许本次" });
   await a.getByRole("button", { name: "ember", exact: true }).click();
   await a.getByRole("button", { name: "notes.py", exact: true }).click();
@@ -131,7 +169,13 @@ async function verify(a, b, disconnect) {
   await allow.waitFor();
   assert.match(sockets[0], /^wss:\/\/mini\.example\.test:/);
   const sid = await a.evaluate(() => localStorage.getItem("mini.sid"));
-  assert.equal(await b.evaluate(async (id) => (await fetch("/api/sessions/" + id)).status, sid), 404);
+  assert.equal(
+    await b.evaluate(
+      async (id) => (await fetch("/api/sessions/" + id)).status,
+      sid,
+    ),
+    404,
+  );
   await a.getByRole("button", { name: "新建会话" }).click();
   await a.getByRole("button", { name: /从空白开始/ }).click();
   await a.getByText("工作区为空", { exact: true }).waitFor();
@@ -160,8 +204,8 @@ async function verify(a, b, disconnect) {
   await allow.waitFor();
   const peer = await a.context().newPage();
   await peer.goto(a.url());
-  await peer.getByRole("group", {name: "工具审批"}).waitFor();
-  const card = a.getByRole("group", {name: "工具审批"});
+  await peer.getByRole("group", { name: "工具审批" }).waitFor();
+  const card = a.getByRole("group", { name: "工具审批" });
   assert.equal(await card.getByRole("button").count(), 4);
   await a.locator(".new").focus();
   await a.keyboard.press("a");
@@ -171,6 +215,12 @@ async function verify(a, b, disconnect) {
   await card.dispatchEvent("compositionend");
   assert.ok(await allow.isVisible());
   await a.keyboard.press("1");
+  await a
+    .locator(".answer")
+    .filter({ hasText: "版本要求" })
+    .locator("em")
+    .waitFor();
+  await a.reload();
   await peer.getByText("已保存", { exact: true }).waitFor();
   assert.equal(await peer.locator(".approval").count(), 0);
   await peer.close();
@@ -179,19 +229,78 @@ async function verify(a, b, disconnect) {
   assert.match(await a.locator(".steps").innerText(), /pyproject.toml · 3 行/);
   assert.equal(await b.locator("article").count(), 0);
   await send(b);
-  await b.getByRole("group", {name:"工具审批"}).focus();
+  await b.getByRole("group", { name: "工具审批" }).focus();
   await b.keyboard.press("d");
   await b.getByText("已保存", { exact: true }).waitFor();
   assert.match(await b.locator(".answer").innerText(), /未完成配置检查/);
   await b.reload();
   await b.locator("textarea").fill("重复检查");
   await send(b);
-  await b.getByText("已保存", {exact:true}).nth(1).waitFor();
+  await b.getByText("已保存", { exact: true }).nth(1).waitFor();
   assert.equal(await b.locator(".approval").count(), 0);
+  await replay(b);
+  await a.setViewportSize({ width: 390, height: 844 });
+  const input = a.locator("textarea");
+  await input.fill("手机测试");
+  await input.press("Shift+Enter");
+  assert.equal(await input.inputValue(), "手机测试\n");
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await input.fill("检查空项目");
+  await input.press("Enter");
+  await allow.waitFor();
+  assert.equal(await a.locator("article").count(), 2);
+  assert.ok(await a.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await a.getByRole("button", { name: "执行详情" }).click();
+  await a
+    .getByRole("button", { name: "收起侧栏" })
+    .click({ position: { x: 5, y: 5 } });
+  await a.getByRole("button", { name: "仅拒绝本次" }).click();
+  await a.getByText("已保存", { exact: true }).nth(1).waitFor();
   await a.context().clearCookies();
   await a.reload();
-  await a.getByText("已连接", { exact: true }).waitFor();
+  await a.getByRole("button", { name: /修复示例项目/ }).waitFor();
   assert.equal(await a.locator("article").count(), 0);
+}
+
+// 给真实历史事件插入重复序号和缺口，延迟补发，检查重新定位与历史审批状态。
+async function replay(page) {
+  const cursors = [];
+  let sent = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/messages")) sent++;
+  });
+  await page.routeWebSocket(/\/ws\/runs\//, (socket) => {
+    cursors.push(Number(new URL(socket.url()).searchParams.get("after")));
+    const server = socket.connectToServer();
+    const drop = cursors.length === 1;
+    server.onMessage((message) => {
+      const frame = JSON.parse(message);
+      if (drop) frame.events.splice(1, 1);
+      else if (frame.events.length) frame.events.unshift(frame.events[0]);
+      setTimeout(() => socket.send(JSON.stringify(frame)), 160);
+    });
+    server.onClose(() => setTimeout(() => socket.close(), 240));
+  });
+  await page.reload();
+  const articles = page.locator("article");
+  await articles.last().locator(".tool-card").nth(7).waitFor();
+  assert.deepEqual(cursors.slice(0, 2), [0, 1]);
+  assert.equal(await articles.last().locator(".tool-card").count(), 8);
+  await page.getByLabel("选择轮次").selectOption({ index: 0 });
+  await articles.first().locator(".tool-card").nth(7).waitFor();
+  assert.equal(await page.locator(".step").count(), 8);
+  await page.locator(".step").filter({ hasText: "README.md" }).click();
+  const open = articles.first().locator(".tool-card[open]");
+  assert.match(await open.innerText(), /python -m ember/);
+  assert.match(await open.innerText(), /"path": "README.md"/);
+  assert.match(await articles.first().locator(".fail").innerText(), /已拒绝/);
+  assert.equal(await page.locator(".approval").count(), 0);
+  await page.getByRole("button", { name: /回到最新/ }).click();
+  assert.equal(
+    await page.getByLabel("选择轮次").evaluate((e) => e.selectedIndex),
+    1,
+  );
+  assert.equal(sent, 0);
 }
 
 main().catch((error) => {

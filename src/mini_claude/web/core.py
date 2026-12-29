@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import logging
 import os
 import time
@@ -22,8 +21,9 @@ from mini_claude.core.runner import AgentRunner
 from mini_claude.web.demo import DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
 from mini_claude.web.store import DemoStore, new_id
+from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
 from mini_claude.web.usage import UsageLedger
-from mini_claude.web.workspace import TEMPLATES, parts
+from mini_claude.web.workspace import TEMPLATES
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ class Pending:
         return {
             "aid": self.aid,
             "tool": self.tool,
-            "tool_use_id": self.tool_id,
+            "tool_use_id": public_id(self.tool_id),
             "path": self.params["path"],
             "expires": self.expires,
             "scope": "只在当前项目中静态解析 Python 版本要求，不修改文件或运行代码。",
@@ -223,41 +223,9 @@ class DemoCore:
             if current and current.tool_id == raw["tool_use_id"]:
                 self.pending.pop(rid)
             data["decision"] = raw["decision"]
-            data["tool_use_id"] = raw["tool_use_id"]
+            data["tool_use_id"] = public_id(raw["tool_use_id"])
         elif kind.startswith("tool.call_"):
-            data = {
-                k: raw[k]
-                for k in ("tool_name", "tool_use_id", "elapsed_ms", "error_class")
-                if k in raw
-            }
-            if kind == "tool.call_started" and raw["tool_name"] in {
-                "read_file",
-                "list_dir",
-                "check_project",
-            }:
-                path = raw["params"].get("path", ".")
-                if isinstance(path, str):
-                    try:
-                        parts(path)
-                        data["path"] = path
-                    except ValueError:
-                        pass
-            if kind == "tool.call_finished":
-                name = raw["tool_name"]
-                if name in ("task_create", "task_update", "task_get"):
-                    task = json.loads(raw["output"])
-                    data["task"] = {k: task[k] for k in ("id", "subject", "status")}
-                    data["summary"] = f"任务 #{task['id']} · {task['status']}"
-                elif name == "read_file":
-                    data["summary"] = f"{len(raw['output'].splitlines())} 行"
-                elif name == "list_dir":
-                    data["summary"] = f"{len(raw['output'].splitlines())} 项"
-                elif name == "check_project":
-                    data["summary"] = "配置检查完成"
-                elif name == "task_list":
-                    data["summary"] = "已读取任务清单"
-        elif kind == "llm.token":
-            data["token"] = raw["token"]
+            data = tool_data(raw)
         elif kind == "llm.usage":
             data = {
                 k: raw[k]
@@ -279,9 +247,24 @@ class DemoCore:
     async def execute(self, owner: str, sid: str, rid: str, question: str) -> None:
         permissions = DemoPermissions(sid, self.timeout, self.store)
 
-        # 绑定本轮的审批管理器和网页事件投影
+        stream = AnswerStream()
+
+        # 在工具开始前送出上一段可见文本，隐藏推理和模型内部对象不进入公开事件
         async def capture(event: BaseModel) -> None:
-            self.record(rid, permissions, event)
+            kind = getattr(event, "type", "")
+            if kind == "llm.token":
+                token = stream.feed(getattr(event, "token", ""))
+            else:
+                token = (
+                    stream.feed(flush=True)
+                    if kind in {"tool.call_started", "step.finished", "run.finished"}
+                    else ""
+                )
+            if token:
+                with self.store.db:
+                    self.store.append(rid, "llm.token", {"token": token})
+            if kind != "llm.token":
+                self.record(rid, permissions, event)
 
         try:
             project = self.store.check_session(owner, sid)
@@ -305,7 +288,7 @@ class DemoCore:
             )
             if result.status == "success" and result.result.strip():
                 messages = [{"role": "user", "content": question}, *result.messages]
-                self.store.finish(rid, "committed", result.result, messages)
+                self.store.finish(rid, "committed", visible(result.result), messages)
             else:
                 self.store.finish(rid, "failed")
         except asyncio.CancelledError:

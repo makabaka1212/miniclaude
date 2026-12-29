@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import {
+  Activity,
+  ToolCards,
+  subscribe,
+  timeline,
+  terminal,
+  type Trace,
+} from "./timeline";
 import "./style.css";
 
 type Template = { id: string; name: string; prompt: string };
@@ -18,24 +26,21 @@ type Run = {
   status: string;
   usage?: Usage;
 };
-type Pending = { aid: string; tool: string; tool_use_id: string; path: string; scope: string; expires: number };
-type Trace = {
-  run_id: string;
-  seq: number;
-  type: string;
-  data: {
-    token?: string;
-    path?: string;
-    summary?: string;
-    tool_name?: string;
-    tool_use_id?: string;
-    elapsed_ms?: number;
-    decision?: string;
-    task?: { id: number; subject: string; status: string };
-    error_class?: string;
-  };
+type Pending = {
+  aid: string;
+  tool: string;
+  tool_use_id: string;
+  path: string;
+  scope: string;
+  expires: number;
 };
-type Batch = { server_time: number; events: Trace[]; done: boolean; pending: Pending | null; usage: Usage };
+type Batch = {
+  server_time: number;
+  events: Trace[];
+  done: boolean;
+  pending: Pending | null;
+  usage: Usage;
+};
 type Request = { client_msg_id: string; content: string };
 const followText = "把刚才的启动步骤压缩为三行";
 const paths = {
@@ -121,13 +126,15 @@ function UsageDetails({ usage, busy }: { usage?: Usage; busy: boolean }) {
       <summary>本轮模型调用 {usage.calls} 次 · 查看用量</summary>
       {usage.calls > usage.pending && (
         <div>
-          输入 {usage.input_tokens.toLocaleString()} Token
-          （含缓存命中 {usage.cache_read_input_tokens.toLocaleString()}） ·
-          输出 {usage.output_tokens.toLocaleString()} Token
+          输入 {usage.input_tokens.toLocaleString()} Token （含缓存命中{" "}
+          {usage.cache_read_input_tokens.toLocaleString()}） · 输出{" "}
+          {usage.output_tokens.toLocaleString()} Token
         </div>
       )}
       {usage.pending > 0 && (
-        <div>{usage.pending} 次{busy ? "尚未收到回执" : "用量待核对"}，未计入合计</div>
+        <div>
+          {usage.pending} 次{busy ? "尚未收到回执" : "用量待核对"}，未计入合计
+        </div>
       )}
     </details>
   );
@@ -152,7 +159,9 @@ function Files({ sid }: { sid: string }) {
     const id = ++request.current;
     setFailed(false);
     try {
-      const view: View = await api("/sessions/" + sid + "/files?path=" + encodeURIComponent(path));
+      const view: View = await api(
+        "/sessions/" + sid + "/files?path=" + encodeURIComponent(path),
+      );
       if (request.current !== id) return;
       if (view.kind === "directory") setDirectory(view);
       else setFile(view);
@@ -160,140 +169,65 @@ function Files({ sid }: { sid: string }) {
       if (request.current === id) setFailed(true);
     }
   }
-  useEffect(() => { void read("."); }, [sid]);
-  useEffect(() => { if (file) ref.current?.showModal(); }, [file]);
+  useEffect(() => {
+    void read(".");
+  }, [sid]);
+  useEffect(() => {
+    if (file) ref.current?.showModal();
+  }, [file]);
   const path = directory?.path || ".";
   return (
     <div className="files">
-      <h3><Icon i="folder" />当前文件
+      <h3>
+        <Icon i="folder" />
+        当前文件
         <button onClick={() => void read(path)}>刷新</button>
       </h3>
       {path !== "." && (
-        <button className="parent" onClick={() => void read(path.split("/").slice(0,-1).join("/") || ".")}>
+        <button
+          className="parent"
+          onClick={() =>
+            void read(path.split("/").slice(0, -1).join("/") || ".")
+          }
+        >
           ↑ {path}
         </button>
       )}
       {failed && <p role="alert">无法读取此路径，请刷新目录。</p>}
       {directory?.entries.length === 0 && <p className="hint">工作区为空</p>}
       {directory?.entries.map(({ name, directory }) => (
-        <button key={name} className="source" onClick={() => void read(path === "." ? name : path + "/" + name)}>
-          <Icon i={directory ? "folder" : "file"} />{name}
+        <button
+          key={name}
+          className="source"
+          onClick={() => void read(path === "." ? name : path + "/" + name)}
+        >
+          <Icon i={directory ? "folder" : "file"} />
+          {name}
         </button>
       ))}
       {directory?.truncated && <p className="hint">目录过长，列表已截断。</p>}
-      <dialog ref={ref} onClose={() => setFile(undefined)} aria-label="只读文件">
+      <dialog
+        ref={ref}
+        onClose={() => setFile(undefined)}
+        aria-label="只读文件"
+      >
         <div className="file-head">
           <strong>{file?.path}</strong>
-          <button onClick={() => ref.current?.close()} aria-label="关闭文件"><Icon i="close" /></button>
+          <button onClick={() => ref.current?.close()} aria-label="关闭文件">
+            <Icon i="close" />
+          </button>
         </div>
-        <small>当前版本 · 只读 · {file?.size} 字节{file?.truncated && " · 已截断，仅显示开头 32 KiB"}</small>
-        {file?.kind === "text" ? <pre>{file.content}</pre> : <p>二进制文件，无法预览。</p>}
+        <small>
+          当前版本 · 只读 · {file?.size} 字节
+          {file?.truncated && " · 已截断，仅显示开头 32 KiB"}
+        </small>
+        {file?.kind === "text" ? (
+          <pre>{file.content}</pre>
+        ) : (
+          <p>二进制文件，无法预览。</p>
+        )}
       </dialog>
     </div>
-  );
-}
-
-function Activity({
-  events,
-  busy,
-  finished,
-}: {
-  events: Trace[];
-  busy: boolean;
-  finished: boolean;
-}) {
-  const tasks = Array.from(
-    new Map(
-      events.flatMap(({ data }) =>
-        data.task ? [[data.task.id, data.task] as const] : [],
-      ),
-    ).values(),
-  );
-  const calls = events.filter((e) => e.type === "tool.call_started");
-  const names: Record<string, string> = {
-    task_create: "创建任务",
-    task_get: "查看任务",
-    task_list: "查看任务清单",
-    list_dir: "列出目录",
-    task_update: "更新任务状态",
-    read_file: "读取文件",
-    check_project: "检查项目配置",
-  };
-  return (
-    <>
-      <h3>
-        <Icon i="list" />
-        任务清单{" "}
-        <small>
-          {tasks.length
-            ? `${tasks.filter((t) => t.status === "completed").length} / ${tasks.length}`
-            : "0"}
-        </small>
-      </h3>
-      {tasks.length ? (
-        tasks.map((task) => (
-          <div className="task" key={task.id}>
-            <b className={task.status}>
-              {task.status === "completed" && <Icon i="check" />}
-            </b>
-            {task.subject}
-          </div>
-        ))
-      ) : (
-        <p className="hint">
-          {finished ? "本轮没有创建任务。" : "发送问题后，任务会显示在这里。"}
-        </p>
-      )}
-      <div className="rule" />
-      <h3>
-        <Icon i="pulse" />
-        执行时间线 <small>{calls.length} 次调用</small>
-      </h3>
-      {!calls.length && (
-        <p className="hint">{finished ? "本轮没有调用工具" : "等待工具调用"}</p>
-      )}
-      <div className="steps">
-        {calls.map((e) => {
-          const end = [...events]
-            .reverse()
-            .find(
-              (f) =>
-                f.data.tool_use_id === e.data.tool_use_id &&
-                ["tool.call_finished", "tool.call_failed"].includes(f.type),
-            );
-          const failed = end?.type === "tool.call_failed";
-          const summary = [e.data.path, end?.data.summary].filter(Boolean).join(" · ");
-          return (
-            <div
-              key={e.seq}
-              className={"step " + (failed ? "fail" : end ? "ok" : "")}
-            >
-              <b />
-              <div>
-                {names[e.data.tool_name!] ?? e.data.tool_name}
-                <span>
-                  {e.data.tool_name}
-                  {summary && " · " + summary}
-                </span>
-              </div>
-              <small>
-                {failed
-                  ? end?.data.error_class === "permission_denied"
-                    ? "已拒绝"
-                    : "失败"
-                  : end
-                    ? "完成 · " + end.data.elapsed_ms + " ms"
-                    : busy
-                      ? "进行中"
-                      : "已停止"}
-              </small>
-            </div>
-          );
-        })}
-      </div>
-      <div className="rule" />
-
-    </>
   );
 }
 
@@ -304,7 +238,12 @@ const decisions = [
   ["always_deny", "本会话始终拒绝", "D"],
 ] as const;
 
-function ApprovalCard({ item, decide, disabled, remaining }: {
+function ApprovalCard({
+  item,
+  decide,
+  disabled,
+  remaining,
+}: {
   item: Pending;
   decide: (decision: string) => void;
   disabled: boolean;
@@ -317,30 +256,62 @@ function ApprovalCard({ item, decide, disabled, remaining }: {
       role="group"
       aria-label="工具审批"
       tabIndex={0}
-      onCompositionStart={() => { composing.current = true; }}
-      onCompositionEnd={() => { composing.current = false; }}
+      onCompositionStart={() => {
+        composing.current = true;
+      }}
+      onCompositionEnd={() => {
+        composing.current = false;
+      }}
       onKeyDown={(e) => {
-        if (disabled || !remaining || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
-            e.nativeEvent.isComposing || composing.current || e.keyCode === 229 ||
-            !e.currentTarget.contains(document.activeElement)) return;
-        const choice = decisions.find(([, , key], index) =>
-          key === e.key.toUpperCase() || String(index + 1) === e.key);
+        if (
+          disabled ||
+          !remaining ||
+          e.repeat ||
+          e.altKey ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.nativeEvent.isComposing ||
+          composing.current ||
+          e.keyCode === 229 ||
+          !e.currentTarget.contains(document.activeElement)
+        )
+          return;
+        const choice = decisions.find(
+          ([, , key], index) =>
+            key === e.key.toUpperCase() || String(index + 1) === e.key,
+        );
         if (!choice) return;
         e.preventDefault();
         decide(choice[0]);
       }}
     >
-      <strong><Icon i="lock" />允许检查 {item.path} 吗？</strong>
-      <p>{item.tool} · {item.scope}始终决定只对本会话的此工具有效。</p>
+      <strong>
+        <Icon i="lock" />
+        允许检查 {item.path} 吗？
+      </strong>
+      <p>
+        {item.tool} · {item.scope}
+      </p>
       <div>
         {decisions.map(([value, label, key], index) => (
-          <button key={value} aria-label={label} disabled={disabled || !remaining}
-            className={index === 0 ? "allow" : ""} onClick={() => decide(value)}>
-            {label}<kbd>{key} / {index + 1}</kbd>
+          <button
+            key={value}
+            aria-label={label}
+            disabled={disabled || !remaining}
+            className={index === 0 ? "allow" : ""}
+            onClick={() => decide(value)}
+          >
+            {label}
+            <kbd>
+              {key} / {index + 1}
+            </kbd>
           </button>
         ))}
       </div>
-      <small>聚焦卡片可用快捷键 · {remaining} 秒后自动拒绝本次</small>
+      <small>
+        “始终”仅限本会话的此工具 · 聚焦卡片可用快捷键 · {remaining}{" "}
+        秒后自动拒绝本次
+      </small>
     </div>
   );
 }
@@ -354,7 +325,10 @@ function App() {
   const [sid, setSid] = useState("");
   const [runs, setRuns] = useState<Run[]>([]);
   const [liveUsage, setLiveUsage] = useState<{ rid: string; usage: Usage }>();
-  const [events, setEvents] = useState<Trace[]>([]);
+  const [traces, setTraces] = useState<Record<string, Trace[]>>({});
+  const [focused, setFocused] = useState("");
+  const [paused, setPaused] = useState(false);
+  const follow = useRef(true);
   const [pending, setPending] = useState<Pending | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
@@ -373,10 +347,10 @@ function App() {
   const current = sessions.find((s) => s.sid === sid);
   const template = templates.find((t) => t.id === current?.template);
   const busy = last?.status === "running";
-  const text = events
-    .slice(events.map((e) => e.type).lastIndexOf("step.started") + 1)
-    .map((e) => e.data.token || "")
-    .join("");
+  const selected = runs.find((run) => run.rid === focused) ?? last;
+  const previous = selected && selected.rid !== last?.rid ? selected.rid : "";
+  const events = (last && traces[last.rid]) || [];
+  const text = timeline(events).text;
   const denied = events.some((e) => e.type === "permission.denied");
   const notice = (e: unknown) =>
     setError(e instanceof Error ? e.message : "连接失败，请刷新后重试。");
@@ -390,7 +364,9 @@ function App() {
     setSid("");
     setDraft("");
     setRuns([]);
-    setEvents([]);
+    setTraces({});
+    setFocused("");
+    track(true);
     setPending(null);
     setDrawer("");
     setError("");
@@ -416,7 +392,9 @@ function App() {
     setError("");
     setSid("");
     setRuns([]);
-    setEvents([]);
+    setTraces({});
+    setFocused("");
+    track(true);
     setPending(null);
     setDraft("");
     const h = await api("/sessions/" + id);
@@ -441,14 +419,21 @@ function App() {
         setDraft("");
         setPending(null);
         setRuns([]);
-        setEvents([]);
+        setTraces({});
+        setFocused("");
+        track(true);
         localStorage.removeItem("mini.sid");
       }
-      const [data, options] = await Promise.all([api("/sessions"), api("/templates")]);
+      const [data, options] = await Promise.all([
+        api("/sessions"),
+        api("/templates"),
+      ]);
       const list: Session[] = data.sessions;
       setSessions(list);
       setTemplates(options.templates);
-      const active = list.find((s) => s.sid === localStorage.getItem("mini.sid"));
+      const active = list.find(
+        (s) => s.sid === localStorage.getItem("mini.sid"),
+      );
       if (list.length) await select(active ?? list[0], options.templates);
       else {
         choose();
@@ -462,10 +447,33 @@ function App() {
   useEffect(() => {
     void init();
   }, []);
+  function track(enabled: boolean) {
+    follow.current = enabled;
+    setPaused(!enabled);
+  }
+  function jump(id: string) {
+    setDrawer("");
+    track(false);
+    requestAnimationFrame(() => {
+      const node = document.getElementById(id);
+      if (node instanceof HTMLDetailsElement) node.open = true;
+      node?.scrollIntoView({ block: "center" });
+    });
+  }
+  function review(id: string) {
+    setFocused(id);
+    jump("turn-" + id);
+  }
+  function latest() {
+    setFocused("");
+    track(true);
+    const element = log.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }
   useEffect(() => {
-    const div = log.current;
-    if (div) div.scrollTop = div.scrollHeight;
-  }, [runs, text, pending?.aid]);
+    const element = log.current;
+    if (element && follow.current) element.scrollTop = element.scrollHeight;
+  }, [runs, traces, pending?.aid]);
   useEffect(() => {
     if (!pending) return;
     setNow(performance.now());
@@ -475,87 +483,57 @@ function App() {
 
   useEffect(() => {
     if (!last || !sid) return;
-    let stopped = false,
-      cursor = 0,
-      timer = 0,
-      socket: WebSocket;
-    let disposed = false;
     const rid = last.rid;
-    setEvents([]);
+    let disposed = false;
     setPending(null);
-    function open() {
-      if (stopped) return;
-      timer = 0;
-      socket = new WebSocket(
-        `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/runs/${rid}?after=${cursor}`,
-      );
-      socket.onopen = () => {
-        if (!stopped) setLink("已连接");
-      };
-      socket.onmessage = async (message) => {
-        if (stopped || selection.current !== sid) return;
-        const batch: Batch = JSON.parse(message.data);
+    const close = subscribe<Batch>(
+      rid,
+      traces[rid] || [],
+      (all, batch) => {
+        if (selection.current !== sid) return;
+        setTraces((old) => ({ ...old, [rid]: all }));
         setLiveUsage({ rid, usage: batch.usage });
-        const fresh: Trace[] = [];
-        let gap = false;
-        for (const e of batch.events) {
-          if (e.run_id !== rid || e.seq <= cursor) continue;
-          if (e.seq !== cursor + 1) {
-            gap = true;
-            socket.close();
-            break;
-          }
-          fresh.push(e);
-          cursor = e.seq;
-        }
-        setEvents((old) => [...old, ...fresh]);
-        if (gap) return;
         if (batch.pending) {
           const timestamp = performance.now();
-          deadline.current = timestamp + (batch.pending.expires - batch.server_time) * 1000;
+          deadline.current =
+            timestamp + (batch.pending.expires - batch.server_time) * 1000;
           setNow(timestamp);
         }
-        setPending(batch.pending);
-        if (batch.done) {
-          stopped = true;
-          setPending(null);
-          try {
-            const [h, s] = await Promise.all([
-              api("/sessions/" + sid),
-              api("/sessions"),
-            ]);
-            if (!disposed && selection.current === sid) {
-              setRuns(h.runs);
-              setSessions(s.sessions);
-            }
-          } catch (e) {
-            if (!disposed) {
-              setLink("正在重连");
-              stopped = false;
-              timer = window.setTimeout(open, 1000);
-            }
-          }
+        setPending(batch.done ? null : batch.pending);
+      },
+      setLink,
+      async () => {
+        const [history, list] = await Promise.all([
+          api("/sessions/" + sid),
+          api("/sessions"),
+        ]);
+        if (!disposed && selection.current === sid) {
+          setRuns(history.runs);
+          setSessions(list.sessions);
         }
-      };
-      socket.onclose = (e) => {
-        if (stopped || timer) return;
-        if (e.code === 1008) {
-          setLink("凭证失效");
-          setError("无法访问该运行，请刷新页面。");
-          return;
-        }
-        setLink("正在重连");
-        timer = window.setTimeout(open, 1000);
-      };
-    }
-    open();
+      },
+    );
     return () => {
       disposed = true;
-      stopped = true;
-      clearTimeout(timer);
-      socket.close();
+      close();
     };
   }, [sid, last?.rid]);
+
+  useEffect(() => {
+    if (!previous || !sid || terminal(traces[previous] || [])) return;
+    return subscribe<Batch>(
+      previous,
+      traces[previous] || [],
+      (all) => {
+        if (selection.current === sid)
+          setTraces((old) => ({ ...old, [previous]: all }));
+      },
+      (status) => {
+        if (status === "凭证失效") setError("无法访问该轮次。");
+      },
+      async () => {},
+    );
+  }, [sid, previous]);
 
   async function send() {
     const content = draft.trim();
@@ -574,7 +552,8 @@ function App() {
       retries.current.delete(sid);
       if (selection.current !== sid) return;
       setDraft("");
-      setEvents([]);
+      setFocused("");
+      track(true);
       setRuns((old) => [
         ...old.filter((r) => r.rid !== run_id),
         { rid: run_id, question: content, status: "running", answer: "" },
@@ -594,28 +573,33 @@ function App() {
   }
 
   async function decide(choice: string) {
-    if (!pending || !last || approvalBusy || performance.now() >= deadline.current) return;
+    if (
+      !pending ||
+      !last ||
+      approvalBusy ||
+      performance.now() >= deadline.current
+    )
+      return;
     setApprovalBusy(true);
     setError("");
     try {
       await api(`/runs/${last.rid}/approvals/${pending.aid}`, {
         decision: choice,
       });
-      setPending((current) => current?.aid === pending.aid ? null : current);
+      setPending((current) => (current?.aid === pending.aid ? null : current));
     } catch (e) {
       if (selection.current === sid) {
         if (e instanceof Error && e.message === errors.APPROVAL_EXPIRED)
-          setPending((current) => current?.aid === pending.aid ? null : current);
+          setPending((current) =>
+            current?.aid === pending.aid ? null : current,
+          );
         notice(e);
       }
     } finally {
       setApprovalBusy(false);
     }
   }
-  const remaining = Math.max(
-    0,
-    Math.ceil((deadline.current - now) / 1000),
-  );
+  const remaining = Math.max(0, Math.ceil((deadline.current - now) / 1000));
   return (
     <div className={"workspace " + drawer}>
       {drawer && (
@@ -630,11 +614,7 @@ function App() {
           <Mark />
           MiniClaude
         </div>
-        <button
-          className="new"
-          disabled={saving}
-          onClick={choose}
-        >
+        <button className="new" disabled={saving} onClick={choose}>
           <Icon i="plus" />
           新建会话
         </button>
@@ -648,8 +628,16 @@ function App() {
               onClick={() => select(s).catch(notice)}
             >
               <Icon i="chat" />
-              <span>{s.title || templates.find((t) => t.id === s.template)?.name || "空白工作区"}</span>
-              {s.status === "running" && <i />}
+              <span>
+                {s.title ||
+                  templates.find((t) => t.id === s.template)?.name ||
+                  "空白工作区"}
+              </span>
+              {s.sid === sid && pending ? (
+                <small className="pending-label">待审批</small>
+              ) : (
+                s.status === "running" && <i aria-label="运行中" />
+              )}
             </button>
           ))}
         </nav>
@@ -684,7 +672,8 @@ function App() {
             <Icon i="panels" />
           </button>
           <Icon i="folder" />
-          {sid ? (template?.name || "空白工作区") : "新建会话"} <span className="flag">只读分析</span>
+          {sid ? template?.name || "空白工作区" : "新建会话"}{" "}
+          <span className="flag">只读分析</span>
           <span className="connection">
             <i />
             {link}
@@ -694,35 +683,64 @@ function App() {
             执行详情
           </button>
         </header>
-        <div className="log" ref={log}>
+        <div
+          className="log"
+          ref={log}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            track(el.scrollHeight - el.clientHeight - el.scrollTop < 36);
+          }}
+        >
           <section>
             {!runs.length && (
               <div className="intro">
                 <Mark />
-                <h1>{sid ? (template?.name ?? "空白工作区") : "从一个项目开始"}</h1>
-                <p>{sid
-                  ? (template ? "检查空笔记库启动失败的原因。可在右侧浏览源码，也可以编辑下方问题后发送。" : "这里还没有文件。可以先和 Agent 讨论需求和项目结构。")
-                  : "选择独立工作区，发送问题后才会调用模型。当前支持读取文件、分析代码和提出修复建议。"}
+                <h1>
+                  {sid ? (template?.name ?? "空白工作区") : "从一个项目开始"}
+                </h1>
+                <p>
+                  {sid
+                    ? template
+                      ? "检查空笔记库启动失败的原因。可在右侧浏览源码，也可以编辑下方问题后发送。"
+                      : "这里还没有文件。可以先和 Agent 讨论需求和项目结构。"
+                    : "选择独立工作区，发送问题后才会调用模型。当前支持读取文件、分析代码和提出修复建议。"}
                 </p>
-                {!sid && templates.map((t) => (
-                  <button key={t.id} className="example" disabled={saving} onClick={() => void create(t.id)}>
-                    <Icon i="terminal" />
-                    <div>修复示例项目<small>{t.name} · 排查空笔记库启动失败</small></div>
-                    <Icon i="arrow" />
-                  </button>
-                ))}
+                {!sid &&
+                  templates.map((t) => (
+                    <button
+                      key={t.id}
+                      className="example"
+                      disabled={saving}
+                      onClick={() => void create(t.id)}
+                    >
+                      <Icon i="terminal" />
+                      <div>
+                        修复示例项目
+                        <small>{t.name} · 排查空笔记库启动失败</small>
+                      </div>
+                      <Icon i="arrow" />
+                    </button>
+                  ))}
                 {!sid && (
-                  <button className="example" disabled={saving || !model} onClick={() => void create("blank")}>
+                  <button
+                    className="example"
+                    disabled={saving || !model}
+                    onClick={() => void create("blank")}
+                  >
                     <Icon i="plus" />
-                    <div>从空白开始<small>新建空目录，讨论你的项目想法</small></div>
+                    <div>
+                      从空白开始<small>新建空目录，讨论你的项目想法</small>
+                    </div>
                     <Icon i="arrow" />
                   </button>
                 )}
-                <small className="privacy">匿名访客 · 凭证有效期 24 小时 · 请勿提交敏感信息</small>
+                <small className="privacy">
+                  匿名访客 · 凭证有效期 24 小时 · 请勿提交敏感信息
+                </small>
               </div>
             )}
-            {runs.map((r) => (
-              <article key={r.rid}>
+            {runs.map((r, index) => (
+              <article key={r.rid} id={"turn-" + r.rid}>
                 <div className="question">{r.question}</div>
                 <h4>
                   <Mark />
@@ -734,18 +752,34 @@ function App() {
                         ? "执行中"
                         : ""}
                   </small>
+                  <button
+                    className="review"
+                    aria-pressed={selected?.rid === r.rid}
+                    onClick={() => review(r.rid)}
+                  >
+                    第 {index + 1} 轮 · 查看执行
+                  </button>
                 </h4>
+                <ToolCards
+                  events={traces[r.rid] || []}
+                  busy={r.status === "running"}
+                />
                 {r.status === "running" ? (
                   <>
                     {pending ? (
-                      <ApprovalCard key={pending.aid} item={pending} decide={decide}
-                        remaining={remaining} disabled={approvalBusy} />
+                      <ApprovalCard
+                        key={pending.aid}
+                        item={pending}
+                        decide={decide}
+                        remaining={remaining}
+                        disabled={approvalBusy}
+                      />
                     ) : (
                       <p className="answer">
                         {text ||
                           (denied
                             ? "已拒绝检查，正在整理可用信息…"
-                            : "正在分析示例项目…")}
+                            : "正在分析项目…")}
                         <em />
                       </p>
                     )}
@@ -771,6 +805,11 @@ function App() {
           </section>
         </div>
         <footer>
+          {paused && (
+            <button className="latest" onClick={latest}>
+              ↓ 回到最新{pending ? " · 有审批待处理" : ""}
+            </button>
+          )}
           {error && (
             <div className="error" role="alert">
               {error}
@@ -790,61 +829,88 @@ function App() {
               {followText} <Icon i="arrow" />
             </button>
           )}
-          {sid && <div className="composer">
-            <textarea
-              aria-label="输入问题"
-              ref={input}
-              maxLength={2000}
-              value={draft}
-              rows={2}
-              disabled={busy || saving || !sid}
-              placeholder={
-                busy
-                  ? "正在执行本轮任务…"
-                  : "输入问题，Enter 发送，Shift + Enter 换行"
-              }
-              onChange={(e) => edit(e.target.value)}
-              onKeyDown={(e) => {
-                if (
-                  e.key === "Enter" &&
-                  !e.shiftKey &&
-                  !e.nativeEvent.isComposing
-                ) {
-                  e.preventDefault();
-                  void send();
+          {sid && (
+            <div className="composer">
+              <textarea
+                aria-label="输入问题"
+                ref={input}
+                maxLength={2000}
+                value={draft}
+                rows={2}
+                disabled={busy || saving || !sid}
+                placeholder={
+                  busy
+                    ? "正在执行本轮任务…"
+                    : "输入问题，Enter 发送，Shift + Enter 换行"
                 }
-              }}
-            />
-            <div>
-              <span>
-                <i />
-                {model?.model ?? "连接模型中"}
-              </span>
-              <small>
-                {model?.mode === "live"
-                  ? "问题和工具结果将发送至模型服务"
-                  : "固定演示流程 · 不调用外部 API"}
-              </small>
-              <button
-                aria-label="发送"
-                title="发送"
-                disabled={busy || saving || !draft.trim() || !sid}
-                onClick={send}
-              >
-                <Icon i="up" />
-              </button>
+                onChange={(e) => edit(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing &&
+                    e.keyCode !== 229
+                  ) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              <div>
+                <span>
+                  <i />
+                  {model?.model ?? "连接模型中"}
+                </span>
+                <small>
+                  {model?.mode === "live"
+                    ? "问题和工具结果将发送至模型服务"
+                    : "固定演示流程 · 不调用外部 API"}
+                </small>
+                <button
+                  aria-label="发送"
+                  title="发送"
+                  disabled={busy || saving || !draft.trim() || !sid}
+                  onClick={send}
+                >
+                  <Icon i="up" />
+                </button>
+              </div>
             </div>
-          </div>}
+          )}
           {!sid && <small>{model?.model} · 选择工作区后可编辑问题</small>}
         </footer>
       </main>
       <aside className="activity">
-        <div className="caption">最近一轮</div>
+        <div className="caption">执行详情</div>
+        {selected && (
+          <select
+            aria-label="选择轮次"
+            className="turn-select"
+            value={selected.rid}
+            onChange={(e) => review(e.target.value)}
+          >
+            {runs.map((run, index) => (
+              <option key={run.rid} value={run.rid}>
+                第 {index + 1} 轮 · {run.question.slice(0, 30)}
+              </option>
+            ))}
+          </select>
+        )}
         <Activity
-          events={events}
-          busy={busy}
-          finished={last?.status === "committed"}
+          events={(selected && traces[selected.rid]) || []}
+          busy={selected?.status === "running"}
+          jump={jump}
         />
+        {selected && (
+          <UsageDetails
+            usage={
+              selected.status === "running" && liveUsage?.rid === selected.rid
+                ? liveUsage.usage
+                : selected.usage
+            }
+            busy={selected.status === "running"}
+          />
+        )}
         {sid && <Files key={sid} sid={sid} />}
       </aside>
     </div>
