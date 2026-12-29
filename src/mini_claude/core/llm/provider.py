@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,6 +25,10 @@ _RETRY_BACKOFF_S = (1.0, 2.0, 4.0)
 
 log = logging.getLogger(__name__)
 
+# 请求开始时登记独立尝试，返回一个只结算本次回执的回调
+Receipt = Callable[[str | None, UsageStats | None], None]
+AttemptRecorder = Callable[[str, int, int, str], Receipt]
+
 
 # 返回指定模型的最大 context window token 数
 def _context_window(model: str) -> int:
@@ -44,7 +49,14 @@ def _now() -> str:
 
 class AnthropicProvider:
     # 初始化 Anthropic 客户端；client 可在测试时注入以跳过 API key 检查
-    def __init__(self, model: str, client: Any = None, *, disable_thinking: bool = False) -> None:
+    def __init__(
+        self,
+        model: str,
+        client: Any = None,
+        *,
+        disable_thinking: bool = False,
+        recorder: AttemptRecorder | None = None,
+    ) -> None:
         if client is None:
             api_key = os.environ.get("ANTHROPIC_API_KEY")
             if not api_key:
@@ -56,6 +68,13 @@ class AnthropicProvider:
             self._client = client
         self._model = model
         self._disable_thinking = disable_thinking
+        self._recorder = recorder
+
+    # 共享已配置的 SDK 连接池，保持调用统计与本地终端实例相互独立
+    def with_recorder(self, recorder: AttemptRecorder) -> AnthropicProvider:
+        return AnthropicProvider(
+            self._model, self._client, disable_thinking=self._disable_thinking, recorder=recorder
+        )
 
     # 流式调用 Anthropic API，逐 token 发布事件并返回 LlmResponse；网络中断时自动重试
     async def chat(
@@ -97,19 +116,33 @@ class AnthropicProvider:
         if self._disable_thinking:
             kwargs["thinking"] = {"type": "disabled"}
 
-        text_parts: list[str] = []
-        final_message: Any = None
-
         for attempt in range(1, _MAX_STREAM_RETRIES + 1):
-            text_parts = []
+            stats: UsageStats | None = None
+            final_message: Any = None
+            text_parts: list[str] = []
+            receipt = self._recorder(run_id, step, attempt, self._model) if self._recorder else None
+            request_id = None
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
+                    request_id = getattr(stream, "request_id", None)
                     async for text in stream.text_stream:
                         # Only publish token events on the first attempt to avoid TUI duplicates
                         if attempt == 1:
                             await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
                         text_parts.append(text)
                     final_message = await stream.get_final_message()
+                    if receipt and not final_message.stop_reason:
+                        raise httpx.RemoteProtocolError("missing final usage receipt")
+                    usage = final_message.usage
+                    stats = UsageStats(
+                        input_tokens=usage.input_tokens,
+                        output_tokens=usage.output_tokens,
+                        cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
+                        cache_creation_input_tokens=(
+                            getattr(usage, "cache_creation_input_tokens", 0) or 0
+                        ),
+                        context_pct=usage.input_tokens / _context_window(self._model),
+                    )
                 break  # success
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
                 if attempt == _MAX_STREAM_RETRIES:
@@ -132,22 +165,20 @@ class AnthropicProvider:
                     delay,
                 )
                 await asyncio.sleep(delay)
+            finally:
+                if receipt:
+                    receipt(request_id or getattr(final_message, "id", None), stats)
 
-        assert final_message is not None
-
-        usage = final_message.usage
-        cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        context_pct = usage.input_tokens / _context_window(self._model)
+        assert final_message is not None and stats is not None
 
         await bus.publish(
             LlmUsageEvent(
                 run_id=run_id,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_input_tokens=cache_read,
-                cache_creation_input_tokens=cache_create,
-                context_pct=context_pct,
+                input_tokens=stats.input_tokens,
+                output_tokens=stats.output_tokens,
+                cache_read_input_tokens=stats.cache_read_input_tokens,
+                cache_creation_input_tokens=stats.cache_creation_input_tokens,
+                context_pct=stats.context_pct,
                 ts=_now(),
             )
         )
@@ -170,11 +201,5 @@ class AnthropicProvider:
             tool_calls=tool_calls,
             text="".join(text_parts),
             thinking_blocks=thinking_blocks,
-            usage=UsageStats(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_input_tokens=cache_read,
-                cache_creation_input_tokens=cache_create,
-                context_pct=context_pct,
-            ),
+            usage=stats,
         )

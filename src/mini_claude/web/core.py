@@ -15,10 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.runner import AgentRunner
 from mini_claude.web.demo import FILES, DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
 from mini_claude.web.store import DemoStore, new_id
+from mini_claude.web.usage import UsageLedger
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,10 @@ class DemoCore:
         self.key = key
         self.timeout = timeout
         self.runtime = runtime
+        self.provider = runtime.provider
+        if isinstance(self.provider, AnthropicProvider):
+            ledger = UsageLedger(self.store.db, deepseek=runtime.deepseek)
+            self.provider = self.provider.with_recorder(ledger.start)
         self.bus = EventBus()
         self.pending: dict[str, Pending] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
@@ -126,6 +132,7 @@ class DemoCore:
             pending = self.pending.get(cmd.rid)
             return {
                 "events": batch,
+                "usage": self.store.run_usage(cmd.rid),
                 "done": status != "running" and len(batch) < 64,
                 "pending": pending.public() if pending else None,
             }
@@ -182,7 +189,15 @@ class DemoCore:
         elif kind == "llm.token":
             data["token"] = raw["token"]
         elif kind == "llm.usage":
-            data = {k: raw[k] for k in ("input_tokens", "output_tokens")}
+            data = {
+                k: raw[k]
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                )
+            }
         elif kind in ("step.started", "step.finished"):
             data["step"] = raw["step"]
         elif kind not in ("run.started", "run.finished"):
@@ -204,7 +219,7 @@ class DemoCore:
             runner = AgentRunner(
                 config,
                 bus=self.bus,
-                provider=self.runtime.provider,
+                provider=self.provider,
                 extra_handlers=[capture],
                 permission_manager=permissions,
                 isolated_tools=demo_tools,

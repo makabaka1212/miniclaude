@@ -3,7 +3,14 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 
 type Session = { sid: string; title: string; status: string };
-type Run = { rid: string; question: string; answer: string; status: string };
+type Usage = {
+  calls: number;
+  pending: number;
+  input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+};
+type Run = { rid: string; question: string; answer: string; status: string; usage?: Usage };
 type Pending = { aid: string; path: string; expires: number };
 type Trace = {
   run_id: string;
@@ -18,12 +25,10 @@ type Trace = {
     elapsed_ms?: number;
     decision?: string;
     task?: { id: number; subject: string; status: string };
-    input_tokens?: number;
-    output_tokens?: number;
     error_class?: string;
   };
 };
-type Batch = { events: Trace[]; done: boolean; pending: Pending | null };
+type Batch = { events: Trace[]; done: boolean; pending: Pending | null; usage: Usage };
 type Request = { client_msg_id: string; content: string };
 const promptText =
   "请创建一个“分析启动方式”任务，分别读取 README.md 和 pyproject.toml，完成后更新任务状态。用四行说明 Python 最低版本、启动命令、测试命令和一条测试建议。";
@@ -102,6 +107,25 @@ async function api(url: string, body?: object) {
   return result;
 }
 
+function UsageDetails({ usage, busy }: { usage?: Usage; busy: boolean }) {
+  if (!usage?.calls) return null;
+  return (
+    <details className="usage">
+      <summary>本轮模型调用 {usage.calls} 次 · 查看用量</summary>
+      {usage.calls > usage.pending && (
+        <div>
+          输入 {usage.input_tokens.toLocaleString()} Token
+          （含缓存命中 {usage.cache_read_input_tokens.toLocaleString()}） ·
+          输出 {usage.output_tokens.toLocaleString()} Token
+        </div>
+      )}
+      {usage.pending > 0 && (
+        <div>{usage.pending} 次{busy ? "尚未收到回执" : "用量待核对"}，未计入合计</div>
+      )}
+    </details>
+  );
+}
+
 function Activity({
   events,
   busy,
@@ -117,11 +141,6 @@ function Activity({
         data.task ? [[data.task.id, data.task] as const] : [],
       ),
     ).values(),
-  );
-  const totalInput = events.reduce((n, e) => n + (e.data.input_tokens ?? 0), 0);
-  const totalOutput = events.reduce(
-    (n, e) => n + (e.data.output_tokens ?? 0),
-    0,
   );
   const calls = events.filter((e) => e.type === "tool.call_started");
   const names: Record<string, string> = {
@@ -201,11 +220,6 @@ function Activity({
           );
         })}
       </div>
-      {totalInput + totalOutput > 0 && (
-        <div className="usage">
-          本轮 Token · 输入 {totalInput} / 输出 {totalOutput}
-        </div>
-      )}
       <div className="rule" />
       <h3>
         <Icon i="folder" />
@@ -229,6 +243,7 @@ function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sid, setSid] = useState("");
   const [runs, setRuns] = useState<Run[]>([]);
+  const [liveUsage, setLiveUsage] = useState<{ rid: string; usage: Usage }>();
   const [events, setEvents] = useState<Trace[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [draft, setDraft] = useState(promptText);
@@ -342,6 +357,7 @@ function App() {
       socket.onmessage = async (message) => {
         if (stopped || selection.current !== sid) return;
         const batch: Batch = JSON.parse(message.data);
+        setLiveUsage({ rid, usage: batch.usage });
         const fresh: Trace[] = [];
         let gap = false;
         for (const e of batch.events) {
@@ -614,6 +630,10 @@ function App() {
                         : "本轮未完成，请检查模型配置或网络后重试。")}
                   </p>
                 )}
+                <UsageDetails
+                  usage={r.status === "running" && liveUsage?.rid === r.rid ? liveUsage.usage : r.usage}
+                  busy={r.status === "running"}
+                />
               </article>
             ))}
           </section>

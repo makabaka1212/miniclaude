@@ -27,6 +27,7 @@ class RuntimeModel:
     provider: LLMProvider
     name: str
     mode: str
+    deepseek: bool = False
 
 
 # 测试与离线演示必须显式选择模拟模式
@@ -63,11 +64,11 @@ async def open_model(
     deepseek = endpoint.hostname == "api.deepseek.com"
     name = value("MINI_LLM_DEFAULT_MODEL") or value("KAMA_LLM_DEFAULT_MODEL")
     if not name and deepseek:
-        name = "deepseek-v4-flash"
+        name = "deepseek-flash"
     if not key or not name:
         raise ValueError("请配置 ANTHROPIC_API_KEY 和 MINI_LLM_DEFAULT_MODEL，或使用 --mock")
     async with anthropic.AsyncAnthropic(
         api_key=key, base_url=base, timeout=90.0, max_retries=0
     ) as client:
         provider = AnthropicProvider(name, client=client, disable_thinking=deepseek)
-        yield RuntimeModel(provider, name, "live")
+        yield RuntimeModel(provider, name, "live", deepseek=deepseek)

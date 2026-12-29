@@ -478,9 +478,17 @@ h3 small,
 }
 .usage {
   margin-top: 18px;
+  line-height: 1.9;
   color: var(--gray);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.usage summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.usage summary:hover {
+  color: #326247;
 }
 .task .completed {
   background: #498265;

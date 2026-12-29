@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
+from mini_claude.web import usage
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -54,7 +55,7 @@ class DemoStore:
         self.root = root
         self.db = sqlite3.connect(root / "demo.sqlite3")
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + usage.SCHEMA)
         for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
             self.finish(row["rid"], "interrupted")
 
@@ -112,15 +113,29 @@ class DemoStore:
             )
         ]
 
-    # 浏览器只能获取问题、结果和状态，禁止返回内部消息
+    # 仅展示已校验归属的轮次及其计数，不返回内部消息或金额
     def history(self, owner: str, sid: str) -> list[dict[str, Any]]:
         self.check_session(owner, sid)
-        return [
-            dict(row)
-            for row in self.db.execute(
-                "SELECT rid,question,status,answer FROM runs WHERE sid=? ORDER BY rowid", (sid,)
-            )
-        ]
+        rows = self.db.execute(
+            f"""SELECT r.rid,question,status,answer,{usage.PUBLIC_TOTALS}
+                FROM runs r LEFT JOIN model_attempts a ON r.rid=a.rid
+                WHERE r.sid=? GROUP BY r.rowid ORDER BY r.rowid""",
+            (sid,),
+        )
+        runs = []
+        for row in rows:
+            counts = dict(row)
+            run = {key: counts.pop(key) for key in ("rid", "question", "status", "answer")}
+            runs.append({**run, "usage": counts})
+        return runs
+
+    # 事件重放只读当前累计值，不依赖浏览器对增量求和
+    def run_usage(self, rid: str) -> dict[str, int]:
+        return dict(
+            self.db.execute(
+                f"SELECT {usage.PUBLIC_TOTALS} FROM model_attempts a WHERE rid=?", (rid,)
+            ).fetchone()
+        )
 
     # 只恢复成功提交的结构化上下文
     def context(self, sid: str) -> list[dict[str, Any]]:
@@ -145,9 +160,9 @@ class DemoStore:
                 "SELECT 1 FROM runs WHERE sid=? AND status='running'", (sid,)
             ).fetchone():
                 raise HandlerError(409, "SESSION_BUSY")
-            active = self.db.execute(
-                "SELECT count(*) FROM runs WHERE status='running'"
-            ).fetchone()[0]
+            active = self.db.execute("SELECT count(*) FROM runs WHERE status='running'").fetchone()[
+                0
+            ]
             if active >= self.max_concurrent_runs:
                 raise HandlerError(429, "GLOBAL_BUSY")
             rid, now = new_id(), time.time()
