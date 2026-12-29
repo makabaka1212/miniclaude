@@ -18,7 +18,7 @@ type Run = {
   status: string;
   usage?: Usage;
 };
-type Pending = { aid: string; path: string; expires: number };
+type Pending = { aid: string; tool: string; tool_use_id: string; path: string; scope: string; expires: number };
 type Trace = {
   run_id: string;
   seq: number;
@@ -35,7 +35,7 @@ type Trace = {
     error_class?: string;
   };
 };
-type Batch = { events: Trace[]; done: boolean; pending: Pending | null; usage: Usage };
+type Batch = { server_time: number; events: Trace[]; done: boolean; pending: Pending | null; usage: Usage };
 type Request = { client_msg_id: string; content: string };
 const followText = "把刚才的启动步骤压缩为三行";
 const paths = {
@@ -297,6 +297,54 @@ function Activity({
   );
 }
 
+const decisions = [
+  ["allow_once", "仅允许本次", "Y"],
+  ["always_allow", "本会话始终允许", "A"],
+  ["deny_once", "仅拒绝本次", "N"],
+  ["always_deny", "本会话始终拒绝", "D"],
+] as const;
+
+function ApprovalCard({ item, decide, disabled, remaining }: {
+  item: Pending;
+  decide: (decision: string) => void;
+  disabled: boolean;
+  remaining: number;
+}) {
+  const composing = useRef(false);
+  return (
+    <div
+      className="approval"
+      role="group"
+      aria-label="工具审批"
+      tabIndex={0}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
+      onKeyDown={(e) => {
+        if (disabled || !remaining || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
+            e.nativeEvent.isComposing || composing.current || e.keyCode === 229 ||
+            !e.currentTarget.contains(document.activeElement)) return;
+        const choice = decisions.find(([, , key], index) =>
+          key === e.key.toUpperCase() || String(index + 1) === e.key);
+        if (!choice) return;
+        e.preventDefault();
+        decide(choice[0]);
+      }}
+    >
+      <strong><Icon i="lock" />允许检查 {item.path} 吗？</strong>
+      <p>{item.tool} · {item.scope}始终决定只对本会话的此工具有效。</p>
+      <div>
+        {decisions.map(([value, label, key], index) => (
+          <button key={value} aria-label={label} disabled={disabled || !remaining}
+            className={index === 0 ? "allow" : ""} onClick={() => decide(value)}>
+            {label}<kbd>{key} / {index + 1}</kbd>
+          </button>
+        ))}
+      </div>
+      <small>聚焦卡片可用快捷键 · {remaining} 秒后自动拒绝本次</small>
+    </div>
+  );
+}
+
 function App() {
   const [model, setModel] = useState<{ mode: string; model: string } | null>(
     null,
@@ -314,7 +362,8 @@ function App() {
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [link, setLink] = useState("连接中");
   const [drawer, setDrawer] = useState("");
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(performance.now());
+  const deadline = useRef(0);
   const log = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const selection = useRef("");
@@ -419,8 +468,8 @@ function App() {
   }, [runs, text, pending?.aid]);
   useEffect(() => {
     if (!pending) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 500);
+    setNow(performance.now());
+    const timer = setInterval(() => setNow(performance.now()), 500);
     return () => clearInterval(timer);
   }, [pending?.aid]);
 
@@ -461,6 +510,11 @@ function App() {
         }
         setEvents((old) => [...old, ...fresh]);
         if (gap) return;
+        if (batch.pending) {
+          const timestamp = performance.now();
+          deadline.current = timestamp + (batch.pending.expires - batch.server_time) * 1000;
+          setNow(timestamp);
+        }
         setPending(batch.pending);
         if (batch.done) {
           stopped = true;
@@ -540,7 +594,7 @@ function App() {
   }
 
   async function decide(choice: string) {
-    if (!pending || !last || approvalBusy) return;
+    if (!pending || !last || approvalBusy || performance.now() >= deadline.current) return;
     setApprovalBusy(true);
     setError("");
     try {
@@ -549,14 +603,18 @@ function App() {
       });
       setPending((current) => current?.aid === pending.aid ? null : current);
     } catch (e) {
-      if (selection.current === sid) notice(e);
+      if (selection.current === sid) {
+        if (e instanceof Error && e.message === errors.APPROVAL_EXPIRED)
+          setPending((current) => current?.aid === pending.aid ? null : current);
+        notice(e);
+      }
     } finally {
       setApprovalBusy(false);
     }
   }
   const remaining = Math.max(
     0,
-    Math.ceil((pending?.expires || 0) - now / 1000),
+    Math.ceil((deadline.current - now) / 1000),
   );
   return (
     <div className={"workspace " + drawer}>
@@ -680,28 +738,8 @@ function App() {
                 {r.status === "running" ? (
                   <>
                     {pending ? (
-                      <div className="approval">
-                        <strong>
-                          <Icon i="lock" />
-                          允许检查 {pending.path} 吗？
-                        </strong>
-                        <p>仅限当前示例项目。{remaining} 秒后自动拒绝。</p>
-                        <div>
-                          <button
-                            disabled={approvalBusy || !remaining}
-                            onClick={() => decide("deny_once")}
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            className="allow"
-                            disabled={approvalBusy || !remaining}
-                            onClick={() => decide("allow_once")}
-                          >
-                            仅允许本次
-                          </button>
-                        </div>
-                      </div>
+                      <ApprovalCard key={pending.aid} item={pending} decide={decide}
+                        remaining={remaining} disabled={approvalBusy} />
                     ) : (
                       <p className="answer">
                         {text ||

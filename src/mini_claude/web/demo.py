@@ -18,6 +18,7 @@ from mini_claude.core.task.manager import TaskManager
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 from mini_claude.core.tools.registry import ToolRegistry
+from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
 
 
@@ -119,11 +120,30 @@ def demo_tools(manager: TaskManager, *, workspace: Workspace) -> ToolRegistry:
 
 class DemoPermissions(PermissionManager):
     # 禁止加载个人授权文件，待审批集合仅在单轮内有效
-    def __init__(self, session_id: str, timeout: float) -> None:
+    def __init__(self, session_id: str, timeout: float, store: DemoStore) -> None:
         if not session_id.strip():
             raise ValueError("missing web session id")
         self.session_id = session_id
+        self.store = store
         super().__init__({"check_project": ToolPolicy(PermissionDecision.ASK)}, timeout_s=timeout)
+
+    # 从现有的等待请求取得工具及会话，在唤醒执行循环前保存有效的会话级选择
+    def decide(self, tool_id: str, tool: str, decision: str) -> None:
+        request = self._pending.get(tool_id)
+        if (
+            not request
+            or request.future.done()
+            or request.session_id != self.session_id
+            or request.tool_name != tool
+        ):
+            raise HandlerError(409, "APPROVAL_EXPIRED")
+        if decision in ("always_allow", "always_deny"):
+            self.store.remember(self.session_id, tool, decision)
+        self.respond(tool_id, decision)
+
+    # 始终决定由 Web 会话库管理，不使用终端的跨会话缓存
+    def _apply_response(self, decision: str, session_id: str, tool_name: str) -> bool:
+        return session_id == self.session_id and decision in ("allow_once", "always_allow")
 
     # 自动允许浏览与任务操作，配置检查单独询问
     async def check_and_wait(
@@ -147,6 +167,12 @@ class DemoPermissions(PermissionManager):
             return True, "auto_allow"
         if tool_name != "check_project" or params != {"path": "pyproject.toml"}:
             return False, "auto_deny"
+        rule = self.store.rule(session_id, tool_name)
+        if rule:
+            return (
+                rule == "always_allow",
+                "session_allow" if rule == "always_allow" else "session_deny",
+            )
         return await super().check_and_wait(
             tool_use_id, tool_name, params, session_id, event_emitter
         )

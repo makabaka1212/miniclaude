@@ -201,7 +201,7 @@ def create_app(
         return await rpc(request, "submit", sid=sid, message=message.model_dump())
 
     @app.post("/api/runs/{rid}/approvals/{aid}")
-    # 只接受本次允许或拒绝，参数由 Core 绑定
+    # 浏览器只提交决定，作用域和操作参数由 Core 绑定
     async def approve(request: Request, rid: str, aid: str, decision: Approval) -> dict[str, Any]:
         return await rpc(request, "approve", rid=rid, aid=aid, approval=decision.model_dump())
 

@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS sessions(
     title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_owner ON sessions(owner, updated DESC);
+CREATE TABLE IF NOT EXISTS session_rules(
+    sid TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE,
+    tool TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('always_allow','always_deny')),
+    PRIMARY KEY(sid,tool)
+);
 CREATE TABLE IF NOT EXISTS runs(
     rid TEXT PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions,
     request TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL,
@@ -115,6 +120,18 @@ class DemoStore:
         if row is None:
             raise HandlerError(404, "NOT_FOUND")
         return str(row["status"])
+
+    # 保存服务器已经核验的会话级选择，绝不更新本地权限文件
+    def remember(self, sid: str, tool: str, decision: str) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO session_rules VALUES(?,?,?)", (sid, tool, decision))
+
+    # 仅查询该会话下完全相同的工具
+    def rule(self, sid: str, tool: str) -> str | None:
+        row = self.db.execute(
+            "SELECT decision FROM session_rules WHERE sid=? AND tool=?", (sid, tool)
+        ).fetchone()
+        return str(row["decision"]) if row else None
 
     # 创建独立会话
     def create(self, owner: str, template: str = "ember") -> str:

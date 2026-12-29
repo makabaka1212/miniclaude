@@ -371,12 +371,17 @@ em {
   font-size: 13px;
 }
 .approval > div {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
   gap: 8px;
-  justify-content: flex-end;
 }
+.approval:focus-within { outline: 2px solid #c24b2b; outline-offset: 2px; }
+.approval small { display: block; margin-top: 10px; }
+.approval kbd { font: 12px Consolas, monospace; opacity: .85; }
 .approval button {
-  padding: 7px 16px;
+  justify-content: space-between;
+  padding: 9px 12px;
+  font-size: 13px;
   background: white;
   border: 1px solid #e8dad1;
 }

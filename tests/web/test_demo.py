@@ -118,7 +118,8 @@ def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPa
         assert "未完成配置检查" in c.get(b_url).json()["runs"][0]["answer"]
         c.cookies.clear()
         c.cookies.set(COOKIE, guest_a)
-        assert c.post(approval, json={"decision": "always_allow"}).status_code == 422
+        assert c.post(approval, json={"decision": "allow_forever"}).status_code == 422
+        assert c.post(approval, json={**yes, "path": "other"}).status_code == 422
         assert c.post(approval, json=yes).is_success
         assert c.post(approval, json=yes).status_code == 409
         events = collect(c, rid, cursor)
@@ -146,18 +147,20 @@ def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPa
 
 # 功能：拒绝缺少会话或错配到另一会话的工具请求
 # 设计：直接传入本应自动允许的操作，确认身份检查先于工具策略执行
-async def test_permission_binding() -> None:
+async def test_permission_binding(tmp_path: Path) -> None:
+    store = DemoStore(tmp_path)
     with pytest.raises(ValueError):
-        DemoPermissions("", 60)
+        DemoPermissions("", 60, store)
 
     # 错配请求不应产生可供操作的审批
     async def unexpected(event: dict[str, Any]) -> None:
         pytest.fail(str(event))
 
-    manager = DemoPermissions("first", 60)
+    manager = DemoPermissions("first", 60, store)
     for sid in ("", "second"):
         allowed, _ = await manager.check_and_wait("tool", "list_dir", {}, sid, unexpected)
         assert not allowed
+    store.db.close()
 
 
 # 功能：超时默认拒绝，未完成的运行重启后不自动执行

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -47,7 +48,7 @@ class CreateSession(BaseModel):
 
 class Approval(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    decision: Literal["allow_once", "deny_once"]
+    decision: Literal["allow_once", "always_allow", "deny_once", "always_deny"]
 
 
 class DemoCommand(BaseModel):
@@ -76,26 +77,44 @@ class DemoCommand(BaseModel):
     approval: Approval | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class Pending:
     aid: str
+    tool: str
     tool_id: str
+    params: dict[str, Any]
     expires: float
     permissions: DemoPermissions
 
-    # 固定操作在服务端绑定，浏览器只看到待审批摘要
+    # 待办由运行编号索引，工具调用、参数和会话由服务端创建并绑定
     def public(self) -> dict[str, Any]:
-        return {"aid": self.aid, "path": "pyproject.toml", "expires": self.expires}
+        return {
+            "aid": self.aid,
+            "tool": self.tool,
+            "tool_use_id": self.tool_id,
+            "path": self.params["path"],
+            "expires": self.expires,
+            "scope": "只在当前项目中静态解析 Python 版本要求，不修改文件或运行代码。",
+        }
 
 
 class DemoCore:
     # Core 是演示数据库唯一写入方，所有运行共用一个事件总线
-    def __init__(self, root: Path, key: str, *, runtime: RuntimeModel, timeout: float = 60) -> None:
+    def __init__(
+        self,
+        root: Path,
+        key: str,
+        *,
+        runtime: RuntimeModel,
+        timeout: float = 60,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.store = DemoStore(
             root, max_concurrent_runs=int(os.getenv("MINI_WEB_MAX_CONCURRENT_RUNS", "1"))
         )
         self.key = key
         self.timeout = timeout
+        self.clock = clock
         self.runtime = runtime
         self.provider = runtime.provider
         if isinstance(self.provider, AnthropicProvider):
@@ -112,6 +131,15 @@ class DemoCore:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.store.db.close()
+
+    # 绝对截止时间独立于事件回放，过期后立即撤回待办并唤醒工具循环
+    def current_approval(self, rid: str) -> Pending | None:
+        item = self.pending.get(rid)
+        if item and item.expires <= self.clock():
+            del self.pending[rid]
+            item.permissions.respond(item.tool_id, "timeout")
+            return None
+        return item
 
     # 只接收由本地网关构造的受限命令，拒绝通用 RPC 透传
     async def dispatch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -134,7 +162,7 @@ class DemoCore:
             return {"session_id": self.store.create(owner, cmd.template)}
         if cmd.op == "history":
             runs = self.store.history(owner, cmd.sid)
-            pending = self.pending.get(runs[-1]["rid"]) if runs else None
+            pending = self.current_approval(runs[-1]["rid"]) if runs else None
             return {"runs": runs, "pending": pending.public() if pending else None}
         if cmd.op == "submit" and cmd.message:
             rid, fresh = self.store.reserve(
@@ -153,19 +181,20 @@ class DemoCore:
                 owner = self.store.owner(cmd.token)
                 status = self.store.check_run(owner, cmd.rid)
                 batch = self.store.batch(cmd.rid, cmd.after)
-            pending = self.pending.get(cmd.rid)
+            pending = self.current_approval(cmd.rid)
             return {
                 "events": batch,
+                "server_time": self.clock(),
                 "usage": self.store.run_usage(cmd.rid),
                 "done": status != "running" and len(batch) < 64,
                 "pending": pending.public() if pending else None,
             }
         if cmd.op == "approve" and cmd.approval:
-            item = self.pending.get(cmd.rid)
-            if not item or item.aid != cmd.aid or item.expires <= time.time():
+            item = self.current_approval(cmd.rid)
+            if status != "running" or not item or item.aid != cmd.aid:
                 raise HandlerError(409, "APPROVAL_EXPIRED")
+            item.permissions.decide(item.tool_id, item.tool, cmd.approval.decision)
             del self.pending[cmd.rid]
-            item.permissions.respond(item.tool_id, cmd.approval.decision)
             return {"ok": True}
         raise HandlerError(400, "INVALID_COMMAND")
 
@@ -179,7 +208,14 @@ class DemoCore:
         if kind == "permission.requested":
             if raw["session_id"] != permissions.session_id:
                 return
-            item = Pending(new_id(), raw["tool_use_id"], time.time() + self.timeout, permissions)
+            item = Pending(
+                new_id(),
+                raw["tool_name"],
+                raw["tool_use_id"],
+                raw["params"],
+                self.clock() + self.timeout,
+                permissions,
+            )
             self.pending[rid] = item
             data = item.public()
         elif kind in {"permission.granted", "permission.denied"}:
@@ -187,6 +223,7 @@ class DemoCore:
             if current and current.tool_id == raw["tool_use_id"]:
                 self.pending.pop(rid)
             data["decision"] = raw["decision"]
+            data["tool_use_id"] = raw["tool_use_id"]
         elif kind.startswith("tool.call_"):
             data = {
                 k: raw[k]
@@ -240,7 +277,7 @@ class DemoCore:
 
     # 执行与 WebSocket 解耦，异常或取消后清除审批并保留上次已提交历史
     async def execute(self, owner: str, sid: str, rid: str, question: str) -> None:
-        permissions = DemoPermissions(sid, self.timeout)
+        permissions = DemoPermissions(sid, self.timeout, self.store)
 
         # 绑定本轮的审批管理器和网页事件投影
         async def capture(event: BaseModel) -> None:
