@@ -78,6 +78,8 @@ function Mark() {
 const errors: Record<string, string> = {
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
   SESSION_BUSY: "已有一轮任务在运行。",
+  GLOBAL_BUSY: "服务器繁忙，输入已保留。请稍后手动重试。",
+  REQUEST_CONFLICT: "这条消息已提交过，修改内容后请重新发送。",
   APPROVAL_EXPIRED: "审批已处理或过期。",
 };
 async function api(url: string, body?: object) {
@@ -239,7 +241,8 @@ function App() {
   const log = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const selection = useRef("");
-  const retry = useRef<Request | null>(null);
+  const drafts = useRef(new Map<string, string>());
+  const retries = useRef(new Map<string, Request>());
   const last = runs.at(-1);
   const busy = last?.status === "running";
   const text = events
@@ -250,6 +253,10 @@ function App() {
   const notice = (e: unknown) =>
     setError(e instanceof Error ? e.message : "连接失败，请刷新后重试。");
 
+  function edit(value: string) {
+    drafts.current.set(sid, value);
+    setDraft(value);
+  }
   async function select(id: string) {
     selection.current = id;
     setDrawer("");
@@ -258,19 +265,23 @@ function App() {
     setRuns([]);
     setEvents([]);
     setPending(null);
-    retry.current = null;
+    setDraft("");
     const h = await api("/sessions/" + id);
     if (selection.current !== id) return;
     localStorage.setItem("mini.sid", id);
     setRuns(h.runs);
-    setDraft(h.runs.length ? "" : promptText);
+    setDraft(drafts.current.get(id) ?? (h.runs.length ? "" : promptText));
     setSid(id);
     setLink("已连接");
   }
   async function init(fresh = false, newChat = false) {
     try {
       setModel(await api("/model"));
-      if (fresh) await api("/guest", {});
+      if (fresh) {
+        await api("/guest", {});
+        drafts.current.clear();
+        retries.current.clear();
+      }
       let data;
       try {
         data = await api("/sessions");
@@ -392,17 +403,19 @@ function App() {
     if (!sid || busy || saving || !content) return;
     setError("");
     setSaving(true);
+    const retry = retries.current.get(sid);
     const payload =
-      retry.current?.content === content
-        ? retry.current
+      retry?.content === content
+        ? retry
         : { client_msg_id: crypto.randomUUID(), content };
-    retry.current = payload;
+    retries.current.set(sid, payload);
     try {
       const { run_id } = await api(`/sessions/${sid}/messages`, payload);
+      drafts.current.delete(sid);
+      retries.current.delete(sid);
       if (selection.current !== sid) return;
       setDraft("");
       setEvents([]);
-      retry.current = null;
       setRuns((old) => [
         ...old.filter((r) => r.rid !== run_id),
         { rid: run_id, question: content, status: "running", answer: "" },
@@ -531,7 +544,7 @@ function App() {
                 <button
                   className="example"
                   onClick={() => {
-                    setDraft(promptText);
+                    edit(promptText);
                     input.current?.focus();
                   }}
                 >
@@ -618,7 +631,7 @@ function App() {
             <button
               className="follow"
               onClick={() => {
-                setDraft(followText);
+                edit(followText);
                 input.current?.focus();
               }}
             >
@@ -632,13 +645,13 @@ function App() {
               maxLength={2000}
               value={draft}
               rows={2}
-              disabled={busy || saving}
+              disabled={busy || saving || !sid}
               placeholder={
                 busy
                   ? "正在执行本轮任务…"
                   : "输入问题，Enter 发送，Shift + Enter 换行"
               }
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => edit(e.target.value)}
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&

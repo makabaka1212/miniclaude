@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -13,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.core.task.manager import TaskManager
 from mini_claude.web.app import COOKIE, ORIGIN, create_app
-from mini_claude.web.demo import DemoPermissions, DemoRead, demo_tools
+from mini_claude.web.demo import DemoModel, DemoPermissions, DemoRead, demo_tools
 from mini_claude.web.store import DemoStore
 
 HEADERS = {"Origin": ORIGIN, "X-Mini-Request": "local"}
@@ -58,7 +61,8 @@ def collect(c: TestClient, rid: str, after: int = 0) -> list[dict[str, Any]]:
 
 # 功能：双访客并发审批、断线恢复、越权拒绝与提交幂等
 # 设计：两个凭证同时运行，分别同意和拒绝同名文件，交换运行编号以检查各入口
-def test_two_guests(tmp_path: Path, free_port: int) -> None:
+def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINI_WEB_MAX_CONCURRENT_RUNS", "2")
     with gateway(tmp_path, free_port) as c:
         assert c.get("/api/sessions").status_code == 401
         assert c.post("/api/guest", headers={"Origin": "https://other.example"}).status_code == 403
@@ -222,7 +226,7 @@ def test_commit_is_atomic(tmp_path: Path) -> None:
 # 功能：过期凭证无法查询原会话，同一访客的不同会话可独立运行
 # 设计：分别登记两个运行，再使同一个 cookie 过期，校验身份和并发边界
 def test_independent_sessions_and_expiry(tmp_path: Path) -> None:
-    store = DemoStore(tmp_path)
+    store = DemoStore(tmp_path, max_concurrent_runs=2)
     token = store.guest()
     owner = store.owner(token)
     a, b = store.create(owner), store.create(owner)
@@ -233,3 +237,79 @@ def test_independent_sessions_and_expiry(tmp_path: Path) -> None:
     with pytest.raises(HandlerError, match="LOGIN_REQUIRED"):
         store.owner(token)
     store.db.close()
+
+
+# 功能：默认全站仅一个运行，丢失响应后重发不重复调用工具，竞争失败不排队
+# 设计：两个会话并发提交，获胜者等待审批，再分别验证重发、冲突与手动重试
+def test_contended_slot(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINI_WEB_MAX_CONCURRENT_RUNS", raising=False)
+    with gateway(tmp_path, free_port) as c:
+        c.post("/api/guest")
+        urls = ["/api/sessions/" + c.post("/api/sessions").json()["session_id"] for _ in range(2)]
+        with ThreadPoolExecutor(2) as pool:
+            results = [pool.submit(c.post, url + "/messages", json=MSG) for url in urls]
+            responses = [result.result() for result in results]
+        assert sorted(r.status_code for r in responses) == [202, 429]
+        winner = next(i for i, r in enumerate(responses) if r.status_code == 202)
+        first, other = urls[winner], urls[1 - winner]
+        rid = responses[winner].json()["run_id"]
+        _, aid = waiting(c, rid)
+        assert c.post(first + "/messages", json=MSG).json() == {"run_id": rid}
+        conflict = c.post(first + "/messages", json=dict(MSG, content="变更"))
+        assert conflict.json()["detail"] == "REQUEST_CONFLICT"
+        assert c.post(other + "/messages", json=MSG).json()["detail"] == "GLOBAL_BUSY"
+        assert c.post(
+            f"/api/runs/{rid}/approvals/{aid}", json={"decision": "allow_once"}
+        ).is_success
+        events = collect(c, rid)
+        assert sum(e["type"] == "step.started" for e in events) == 5
+        assert sum(e["type"] == "tool.call_started" for e in events) == 6
+        assert len(c.get(first).json()["runs"]) == 1
+        assert c.get(other).json()["runs"] == []
+        second = c.post(other + "/messages", json=MSG).json()["run_id"]
+        assert second != rid
+        _, aid = waiting(c, second)
+        c.post(f"/api/runs/{second}/approvals/{aid}", json={"decision": "deny_once"})
+        collect(c, second)
+
+
+# 功能：审批超时后仍占名额，模型随后失败才释放
+# 设计：暂停超时后的模型步骤，切换访客尝试提交，再触发异常并重新提交
+def test_timeout_holds_slot_until_failure(
+    tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MINI_WEB_MAX_CONCURRENT_RUNS", "1")
+    original = DemoModel.chat
+    entered, resume = Event(), Event()
+
+    # 等待主测试线程验证此时其他访客无法运行
+    async def fail_after_timeout(self: DemoModel, *args: Any, **kwargs: Any) -> Any:
+        if kwargs["step"] == 4:
+            entered.set()
+            await asyncio.to_thread(resume.wait, 10)
+            raise RuntimeError("offline failure")
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(DemoModel, "chat", fail_after_timeout)
+    with gateway(tmp_path, free_port, timeout=0.05) as c:
+        c.post("/api/guest")
+        token = c.cookies[COOKIE]
+        sid = c.post("/api/sessions").json()["session_id"]
+        rid = c.post(f"/api/sessions/{sid}/messages", json=MSG).json()["run_id"]
+        assert entered.wait(10)
+        c.cookies.clear()
+        c.post("/api/guest")
+        other = c.post("/api/sessions").json()["session_id"]
+        url = f"/api/sessions/{other}/messages"
+        assert c.post(url, json=MSG).status_code == 429
+        resume.set()
+        other_token = c.cookies[COOKIE]
+        c.cookies.clear()
+        c.cookies.set(COOKIE, token)
+        with c.websocket_connect(f"{WS}/ws/runs/{rid}", headers=HEADERS) as ws:
+            while not (batch := ws.receive_json())["done"]:
+                pass
+            assert batch["events"][-1]["type"] == "run.failed"
+        c.cookies.clear()
+        c.cookies.set(COOKIE, other_token)
+        assert c.post(url, json=MSG).status_code == 202

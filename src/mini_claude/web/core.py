@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,7 +69,9 @@ class Pending:
 class DemoCore:
     # Core 是演示数据库唯一写入方，所有运行共用一个事件总线
     def __init__(self, root: Path, key: str, *, runtime: RuntimeModel, timeout: float = 60) -> None:
-        self.store = DemoStore(root)
+        self.store = DemoStore(
+            root, max_concurrent_runs=int(os.getenv("MINI_WEB_MAX_CONCURRENT_RUNS", "1"))
+        )
         self.key = key
         self.timeout = timeout
         self.runtime = runtime

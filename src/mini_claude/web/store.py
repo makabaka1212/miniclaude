@@ -46,7 +46,10 @@ def digest(token: str) -> str:
 
 class DemoStore:
     # 在单一 Core 中打开独立数据库，把上次未正常结束的运行标为中断
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, max_concurrent_runs: int = 1) -> None:
+        if max_concurrent_runs < 1:
+            raise ValueError("MINI_WEB_MAX_CONCURRENT_RUNS must be positive")
+        self.max_concurrent_runs = max_concurrent_runs
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self.db = sqlite3.connect(root / "demo.sqlite3")
@@ -126,7 +129,7 @@ class DemoStore:
         )
         return [message for row in rows for message in json.loads(row["messages"])]
 
-    # 在短事务中依次校验归属、查重和会话占位，返回编号与是否需要启动任务
+    # 先查重再在同一写事务内争用名额，审批等待期间运行状态仍为 running
     def reserve(self, owner: str, sid: str, request: str, question: str) -> tuple[str, bool]:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -142,6 +145,11 @@ class DemoStore:
                 "SELECT 1 FROM runs WHERE sid=? AND status='running'", (sid,)
             ).fetchone():
                 raise HandlerError(409, "SESSION_BUSY")
+            active = self.db.execute(
+                "SELECT count(*) FROM runs WHERE status='running'"
+            ).fetchone()[0]
+            if active >= self.max_concurrent_runs:
+                raise HandlerError(429, "GLOBAL_BUSY")
             rid, now = new_id(), time.time()
             self.db.execute(
                 "INSERT INTO runs(rid,sid,request,question,status,started) VALUES(?,?,?,?,?,?)",
