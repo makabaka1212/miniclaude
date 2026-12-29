@@ -12,6 +12,7 @@ from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web.cart import CART, COMMAND
+from mini_claude.web.quota import COMMIT, Quota, QuotaExceeded, usage
 
 MAX_BYTES = 32 * 1024
 MAX_ENTRIES = 256
@@ -75,15 +76,22 @@ def inspect_path(path: Path) -> os.stat_result:
 
 class Workspace:
     # 唯一存储键由已核验归属的服务端会话编号构成
-    def __init__(self, root: Path, sid: str, template: str) -> None:
+    def __init__(self, root: Path, sid: str, template: str, quota: Quota | None = None) -> None:
         if not re.fullmatch("[0-9a-f]{32}", sid):
             raise ValueError("invalid session id")
         self.root = root / "workspaces" / sid
         self.template = template
+        self.quota = quota or Quota.configured()
 
     @contextmanager
     # 只有数据库提交成功才保留新目录，创建失败不清理既有的同名目录
     def provision(self) -> Iterator[None]:
+        with COMMIT, self.create_files():
+            yield
+
+    @contextmanager
+    # 模板未通过容量校验或数据库提交失败时回滚整个新副本
+    def create_files(self) -> Iterator[None]:
         templates = {"blank": {}, "ember": EMBER, "cart": CART}
         if self.template not in templates:
             raise HandlerError(422, "INVALID_TEMPLATE")
@@ -97,10 +105,13 @@ class Workspace:
                 target = self.root.joinpath(*parts(name))
                 target.parent.mkdir(exist_ok=True, parents=True)
                 target.write_text(content, encoding="utf-8", newline="\n")
+            self.quota.enforce(self.root, 0, usage(self.root))
             yield
         except BaseException as exc:
             if created:
                 shutil.rmtree(self.root)
+            if isinstance(exc, QuotaExceeded):
+                raise HandlerError(409, exc.code.upper()) from None
             if isinstance(exc, OSError):
                 raise HandlerError(503, "WORKSPACE_UNAVAILABLE") from None
             raise

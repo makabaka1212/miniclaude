@@ -2,6 +2,9 @@ services:
   core:
     environment:
       MINI_SANDBOX_SOCKET: /run/mini-sandbox/execute.sock
+      MINI_WEB_MAX_CONCURRENT_RUNS: ${MINI_WEB_MAX_CONCURRENT_RUNS:-1}
+      MINI_WORKSPACE_BYTES: ${MINI_WORKSPACE_BYTES:-1073741824}
+      MINI_SITE_BYTES: ${MINI_SITE_BYTES:-10737418240}
     volumes:
       - type: bind
         source: ${MINI_SANDBOX_DIR:-/run/miniclaude-sandbox}

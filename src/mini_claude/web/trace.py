@@ -114,7 +114,8 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
         data["elapsed_ms"] = raw["elapsed_ms"]
     if name == "bash" and (
         raw["type"] == "tool.call_finished"
-        or raw.get("error_class") in {"command_failed", "command_timeout", "sync_failed"}
+        or raw.get("error_class")
+        in {"command_failed", "command_timeout", "sync_failed", "site_quota", "workspace_quota"}
     ):
         receipt = json.loads(raw.get("output", raw.get("error_message", "")))
         data.update(
@@ -144,6 +145,8 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
             if error
             in {
                 "permission_denied",
+                "site_quota",
+                "workspace_quota",
                 "unavailable",
                 "unknown_result",
                 "snapshot_failed",

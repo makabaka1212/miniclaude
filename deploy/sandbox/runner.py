@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import selectors
@@ -17,7 +18,8 @@ from pathlib import Path
 
 ROOT = Path("/work")
 MAX_BYTES = 2 * 1024 * 1024
-MAX_ENTRIES = 512
+MAX_ENTRIES = 32768
+CHUNK = 512 * 1024
 
 
 # 导入临时项目，目录和文件均由执行器重新创建
@@ -31,6 +33,9 @@ def materialize(files: dict[str, str | None]) -> None:
         target = ROOT / name
         if value is None:
             target.mkdir(parents=True, exist_ok=True)
+        elif value.startswith("@"):
+            if target.is_symlink() or not target.is_file() or reference(target) != value:
+                raise ValueError
         else:
             data = base64.b64decode(value, validate=True)
             remaining -= len(data)
@@ -40,6 +45,12 @@ def materialize(files: dict[str, str | None]) -> None:
             target.write_bytes(data)
 
 
+# 逐块计算内容标识，不在容器内复制大文件
+def reference(path: Path) -> str:
+    with path.open("rb") as data:
+        return f"@{path.stat().st_size}:" + hashlib.file_digest(data, "sha256").hexdigest()
+
+
 # 仅在没有存活的子进程时导出，拒绝链接、设备及越界快照
 def snapshot() -> dict[str, str | None]:
     result: dict[str, str | None] = {}
@@ -47,7 +58,7 @@ def snapshot() -> dict[str, str | None]:
     stack = [ROOT]
     while stack:
         with os.scandir(stack.pop()) as entries:
-            for entry in entries:
+            for entry in sorted(entries, key=lambda item: item.name):
                 path = Path(entry.path)
                 name = path.relative_to(ROOT).as_posix()
                 if len(result) >= MAX_ENTRIES or len(name) > 1024 or entry.name.startswith("."):
@@ -56,11 +67,14 @@ def snapshot() -> dict[str, str | None]:
                 if stat.S_ISDIR(info.st_mode):
                     result[name] = None
                     stack.append(path)
-                elif (
-                    stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= remaining
-                ):
-                    remaining -= info.st_size
-                    result[name] = base64.b64encode(path.read_bytes()).decode("ascii")
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    if info.st_size > os.statvfs(ROOT).f_blocks * os.statvfs(ROOT).f_frsize:
+                        raise ValueError
+                    if info.st_size > min(remaining, CHUNK):
+                        result[name] = reference(path)
+                    else:
+                        remaining -= info.st_size
+                        result[name] = base64.b64encode(path.read_bytes()).decode("ascii")
                 else:
                     raise ValueError
     return result
@@ -99,22 +113,82 @@ def run() -> None:
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
         raise SystemExit(125)
     print('{"started":true}', flush=True)
-    while line := sys.stdin.buffer.readline(6 * 1024 * 1024 + 1):
+    while line := sys.stdin.buffer.readline(24 * 1024 * 1024 + 1):
         if not line.endswith(b"\n"):
             raise ValueError
         request = json.loads(line)
-        execute(request)
+        if "transfer" in request:
+            try:
+                result = transfer(request["transfer"])
+            except OSError as exc:
+                result = {"ok": False, "quota": exc.errno == 28}
+            print(json.dumps(result), flush=True)
+        else:
+            execute(request)
         del request
 
 
 # 命令之间清空执行副本，以 Core 已提交的持久工作区为准
-def execute(request: dict) -> None:
+def reset() -> None:
     for path in ROOT.iterdir():
         if path.is_symlink() or not path.is_dir():
             path.unlink()
         else:
             shutil.rmtree(path)
-    materialize(request["files"])
+
+
+# 分片只在空闲实例上读写当前副本，逐级拒绝链接或越界名称
+def transfer(request: dict) -> dict:
+    action = request["action"]
+    if action == "reset":
+        reset()
+        return {"ok": True}
+    target = ROOT
+    for part in request["name"].split("/"):
+        if not part or part.startswith("."):
+            raise ValueError
+        target /= part
+        if target.is_symlink():
+            raise ValueError
+    if action == "put":
+        block = base64.b64decode(request["data"], validate=True)
+        if len(block) > CHUNK:
+            raise ValueError
+        target.parent.mkdir(exist_ok=True, parents=True)
+        with target.open("ab") as output:
+            output.write(block)
+        return {"ok": True}
+    if action == "get" and target.is_file() and target.stat().st_nlink == 1:
+        with target.open("rb") as data:
+            data.seek(request["offset"])
+            return {"ok": True, "data": base64.b64encode(data.read(CHUNK)).decode()}
+    raise ValueError
+
+
+# 导入小文件并核对分片，所有内容完整后再运行命令
+def execute(request: dict) -> None:
+    if not any(value and value.startswith("@") for value in request["files"].values()):
+        reset()
+    try:
+        materialize(request["files"])
+    except OSError as exc:
+        if exc.errno != 28:
+            raise
+        print(
+            json.dumps(
+                dict(
+                    files=None,
+                    timeout=False,
+                    output="",
+                    exit_code=1,
+                    elapsed_ms=0,
+                    truncated=False,
+                    quota=True,
+                )
+            ),
+            flush=True,
+        )
+        return
     start = time.monotonic()
     timeout = min(120, max(1, int(request["timeout"])))
     limit = min(65536, max(64, int(request["output_limit"])))
@@ -165,6 +239,7 @@ def execute(request: dict) -> None:
             output.extend(data[:room])
         code = process.wait()
     clean = quiescent()
+    quota = os.statvfs(ROOT).f_bavail == 0 and (code != 0 or b"No space left on device" in output)
     result = {
         "exit_code": 124 if expired else code,
         "timeout": expired,
@@ -172,8 +247,9 @@ def execute(request: dict) -> None:
         "output": output.decode("utf-8", errors="replace"),
         "elapsed_ms": round((time.monotonic() - start) * 1000),
         "files": None,
+        "quota": quota,
     }
-    if clean and not expired:
+    if clean and not expired and not quota:
         try:
             result["files"] = snapshot()
         except (ValueError, OSError):

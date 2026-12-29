@@ -11,6 +11,7 @@ from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web import usage
+from mini_claude.web.quota import Quota
 from mini_claude.web.workspace import Workspace
 
 GUEST_TTL = 86400
@@ -60,6 +61,7 @@ class DemoStore:
         if max_concurrent_runs < 1:
             raise ValueError("MINI_WEB_MAX_CONCURRENT_RUNS must be positive")
         self.max_concurrent_runs = max_concurrent_runs
+        self.quota = Quota.configured()
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self.db = sqlite3.connect(root / "demo.sqlite3")
@@ -72,7 +74,7 @@ class DemoStore:
                 self.db.execute("ALTER TABLE sessions ADD COLUMN template TEXT")
         # 兼容旧版固定示例，迁移中断时只处理尚未初始化的会话
         for row in self.db.execute("SELECT sid FROM sessions WHERE template IS NULL").fetchall():
-            project = Workspace(root, row["sid"], "ember")
+            project = Workspace(root, row["sid"], "ember", self.quota)
             with project.provision(), self.db:
                 self.db.execute("UPDATE sessions SET template='ember' WHERE sid=?", (row["sid"],))
         for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
@@ -109,7 +111,7 @@ class DemoStore:
         ).fetchone()
         if row is None:
             raise HandlerError(404, "NOT_FOUND")
-        return Workspace(self.root, sid, row["template"])
+        return Workspace(self.root, sid, row["template"], self.quota)
 
     # 查询运行的归属与当前状态，未知编号与越权返回一致
     def check_run(self, owner: str, rid: str) -> str:
@@ -136,7 +138,7 @@ class DemoStore:
     # 创建独立会话
     def create(self, owner: str, template: str = "ember") -> str:
         sid = new_id()
-        with Workspace(self.root, sid, template).provision(), self.db:
+        with Workspace(self.root, sid, template, self.quota).provision(), self.db:
             self.db.execute(
                 "INSERT INTO sessions(sid,owner,template,updated) VALUES(?,?,?,?)",
                 (sid, owner, template, time.time()),

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-FRAME = 6 * 1024 * 1024
+FRAME = 24 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ class Limits:
     memory_mb: int = 512
     pids: int = 64
     tmp_mb: int = 32
-    work_mb: int = 32
+    work_mb: int = 1024
     seconds: int = 120
     output_bytes: int = 65536
 
@@ -36,7 +36,12 @@ class Limits:
             raise ValueError("invalid runtime or image")
 
     # 固定只读根、断网、无卷和非特权身份，命令与快照只走标准输入
-    def argv(self, name: str) -> list[str]:
+    def argv(self, name: str, budget: int | None = None) -> list[str]:
+        ceiling = self.work_mb * 1024**2
+        if budget is not None:
+            if type(budget) is not int or budget < 0:
+                raise ValueError
+            ceiling = max(1, min(ceiling, budget))
         return [
             "docker",
             "run",
@@ -69,7 +74,7 @@ class Limits:
             "--tmpfs",
             f"/tmp:size={self.tmp_mb}m,mode=1777,nosuid,nodev,noexec",
             "--tmpfs",
-            f"/work:size={self.work_mb}m,uid=10001,gid=10001,mode=0700,nosuid,nodev",
+            f"/work:size={ceiling},uid=10001,gid=10001,mode=0700,nosuid,nodev",
             self.image,
         ]
 
@@ -92,13 +97,13 @@ class Broker:
         self.lifecycle = asyncio.Lock()
 
     # 启动附着式容器，等待 PID 1 校验挂载与身份后才报告可用
-    async def start(self, key: str, capacity: int) -> dict[str, Any]:
+    async def start(self, key: str, capacity: int, budget: int | None = None) -> dict[str, Any]:
         async with self.lifecycle:
             if key in self.workers or len(self.workers) >= capacity:
                 return {"error": "unavailable"}
             name = "mini-job-" + secrets.token_hex(16)
             process = await asyncio.create_subprocess_exec(
-                *self.limits.argv(name),
+                *self.limits.argv(name, budget),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -150,22 +155,25 @@ class Broker:
 
     # 只允许已有会话串行执行一条命令，超时与取消时销毁整个容器
     async def execute(self, key: str, job: dict[str, Any]) -> dict[str, Any]:
+        if set(job) == {"transfer"} and isinstance(job["transfer"], dict):
+            return await self.exchange(key, job, 10)
         if set(job) != {"command", "timeout", "files"} or not isinstance(job["files"], dict):
             raise ValueError
         if not isinstance(job["command"], str) or not 0 < len(job["command"]) <= 4096:
             raise ValueError
         if type(job["timeout"]) is not int or not 1 <= job["timeout"] <= 120:
             raise ValueError
+        timeout = min(job["timeout"], self.limits.seconds)
+        return await self.exchange(
+            key, {**job, "timeout": timeout, "output_limit": self.limits.output_bytes}, timeout
+        )
+
+    # 每实例只发送一个命令帧或文件分片，限制帧长与响应时间
+    async def exchange(self, key: str, job: dict[str, Any], timeout: int) -> dict[str, Any]:
         worker = self.workers.get(key)
         if not worker or worker.busy:
             return {"error": "unavailable"}
-        timeout = min(job["timeout"], self.limits.seconds)
-        body = (
-            json.dumps(
-                {**job, "timeout": timeout, "output_limit": self.limits.output_bytes}
-            ).encode()
-            + b"\n"
-        )
+        body = json.dumps(job).encode() + b"\n"
         if len(body) > FRAME:
             raise ValueError
         worker.busy = True
@@ -189,11 +197,13 @@ class Broker:
     # 控制消息仅由 Core 生成，独立调用仍支持执行后立即回收
     async def run(self, job: dict[str, Any]) -> dict[str, Any]:
         if "op" not in job:
+            job = job.copy()
+            budget = job.pop("budget", None)
             if set(job) != {"command", "timeout", "files"}:
                 raise ValueError
             key = secrets.token_hex(16)
             try:
-                if not (await self.start(key, 1)).get("started"):
+                if not (await self.start(key, 1, budget)).get("started"):
                     return {"error": "unavailable"}
                 return await self.execute(key, job)
             finally:
@@ -203,8 +213,12 @@ class Broker:
         op = request.pop("op")
         if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
             raise ValueError
-        if op == "start" and set(request) == {"capacity"} and type(request["capacity"]) is int:
-            return await self.start(key, request["capacity"])
+        if (
+            op == "start"
+            and set(request) == {"capacity", "budget"}
+            and type(request["capacity"]) is int
+        ):
+            return await self.start(key, request["capacity"], request["budget"])
         if op == "stop" and not request:
             return {"stopped": await self.stop(key)}
         if op == "execute":

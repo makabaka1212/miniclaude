@@ -92,6 +92,8 @@ function Mark() {
 const errors: Record<string, string> = {
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
   WORKSPACE_UNAVAILABLE: "创建工作区失败，请稍后重试。",
+  WORKSPACE_QUOTA: "当前工作区容量不足，无法创建示例。",
+  SITE_QUOTA: "全站存储空间不足，已有项目仍可读取。",
   INVALID_TEMPLATE: "示例已不可用，请刷新后重试。",
   SESSION_BUSY: "已有一轮任务在运行。",
   GLOBAL_BUSY: "服务器繁忙，输入已保留。请稍后手动重试。",

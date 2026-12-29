@@ -124,6 +124,8 @@ const failures: Record<string, string> = {
   sync_failed: "未能同步工作区",
   command_timeout: "命令超时",
   command_failed: "命令失败",
+  workspace_quota: "当前工作区容量不足",
+  site_quota: "全站存储空间不足",
 };
 
 // 一轮内按调用编号配对。保留工具前的文本，末段由持久化回答校准。

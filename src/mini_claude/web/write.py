@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.web.quota import COMMIT, QuotaExceeded, allocated, usage
 from mini_claude.web.workspace import MAX_BYTES, Workspace, inspect_path, parts
 
 
@@ -117,6 +118,11 @@ class WriteFile(BaseTool):
 
     # 同目录写入临时文件，只有完整落盘且版本一致才原子替换
     async def invoke(self, params: dict[str, object]) -> ToolResult:
+        with COMMIT:
+            return self.commit(params)
+
+    # 计算临时文件实际分配和替换目标的净增长，只在额度内发布新版本
+    def commit(self, params: dict[str, object]) -> ToolResult:
         proposal, approved = self.proposal, self.approved
         self.approved = False
         if not approved or not proposal or params != proposal.model_dump():
@@ -126,6 +132,8 @@ class WriteFile(BaseTool):
             if not self.current():
                 return ToolResult("文件已经变化，需重新读取和审批。", True, "stale_file")
             target = self.workspace.root.joinpath(*parts(proposal.path))
+            previous = usage(self.workspace.root)
+            old_size = allocated(target.lstat()) if self.before else 0
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 dir=target.parent, prefix=".write-", delete=False
@@ -136,9 +144,14 @@ class WriteFile(BaseTool):
                 os.fsync(file.fileno())
             if not self.current():
                 return ToolResult("文件已经变化，需重新读取和审批。", True, "stale_file")
+            self.workspace.quota.enforce(
+                self.workspace.root, previous, previous - old_size + allocated(temporary.stat())
+            )
             os.replace(temporary, target)
             temporary = None
             return ToolResult(f"已写入 {proposal.path}，共 {self.review['bytes']} 字节。")
+        except QuotaExceeded as exc:
+            return ToolResult(str(exc), True, exc.code)
         except (OSError, ValueError):
             return ToolResult("写入失败，请检查路径、文件权限和可用空间。", True, "write_failed")
         finally:

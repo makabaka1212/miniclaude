@@ -16,6 +16,7 @@ class Executor(Protocol):
 @dataclass
 class Instance:
     key: str
+    budget: int = 0
     state: str = "starting"
     idle_since: float | None = None
     alarm: asyncio.Task[None] | None = None
@@ -112,10 +113,13 @@ class SandboxPool:
         return False
 
     # 启停串行化，命令执行不占管理锁，其他会话可并行执行
-    async def acquire(self, sid: str) -> Instance | None:
+    async def acquire(self, sid: str, budget: int) -> Instance | None:
         async with self.lock:
             current = self.instances.get(sid)
-            if current and current.state == "stop_failed":
+            if current and (
+                current.state == "stop_failed"
+                or (current.state == "ready" and current.budget != budget)
+            ):
                 if not await self.stop_locked(sid, current):
                     return None
                 current = None
@@ -132,11 +136,16 @@ class SandboxPool:
                 _, victim = min(candidates)
                 if not await self.stop_locked(victim, self.instances[victim]):
                     return None
-            item = Instance(secrets.token_hex(16))
+            item = Instance(secrets.token_hex(16), budget)
             self.instances[sid] = item
             try:
                 reply = await self.backend.run(
-                    {"op": "start", "instance": item.key, "capacity": self.capacity}
+                    {
+                        "op": "start",
+                        "instance": item.key,
+                        "capacity": self.capacity,
+                        "budget": budget,
+                    }
                 )
                 if reply.get("started") is True:
                     item.state = "ready"
@@ -148,17 +157,23 @@ class SandboxPool:
 
     # 运行中的通信异常不重发请求，销毁执行结果不确定的实例
     async def execute(self, sid: str, job: dict[str, Any]) -> dict[str, Any]:
-        item = await self.acquire(sid)
+        job = job.copy()
+        item = await self.acquire(sid, job.pop("budget", 1024**3))
         if not item:
             return {"error": "unavailable"}
         item.state = "running"
         healthy = False
         try:
             response = await self.backend.run({**job, "op": "execute", "instance": item.key})
-            healthy = "exit_code" in response or response.get("error") in {
-                "source_denied",
-                "source_failed",
-            }
+            healthy = (
+                "exit_code" in response
+                or response.get("ok") is True
+                or response.get("error")
+                in {
+                    "source_denied",
+                    "source_failed",
+                }
+            )
             return response
         finally:
             if healthy:
