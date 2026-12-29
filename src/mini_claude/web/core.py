@@ -141,6 +141,7 @@ class DemoCore:
                 self.executor,
                 self.store.max_concurrent_runs,
                 clock=time.monotonic if clock is time.time else clock,
+                track=self.store.track_instance,
             )
             if self.executor and getattr(type(self.executor), "managed", False) is True
             else None
@@ -156,13 +157,27 @@ class DemoCore:
         self.stopping = asyncio.Event()
         self.cleaner = asyncio.create_task(self.maintain())
 
+    # 仅向可信执行服务发送幂等的停止请求，未确认时保留登记并暂停新运行
+    async def recover(self) -> None:
+        if not self.pool:
+            return
+        for sid, key in list(self.store.orphans.items()):
+            try:
+                async with asyncio.timeout(15):
+                    result = await self.pool.backend.run({"op": "stop", "instance": key})
+                if result.get("stopped") is True:
+                    self.store.track_instance(sid, key, False)
+            except (OSError, ValueError, TimeoutError):
+                logger.warning("sandbox recovery deferred")
+
     # 到期先持久化清理权，再逐个停止实例、清理目录并合并账本
     async def cleanup_expired(self) -> None:
         async with self.cleanup_lock:
+            await self.recover()
             for candidate in self.store.expired():
                 sid = candidate["sid"]
                 try:
-                    if not self.store.claim(candidate):
+                    if sid in self.store.orphans or not self.store.claim(candidate):
                         continue
                     if self.pool and not await self.pool.retire(sid):
                         continue
@@ -179,7 +194,9 @@ class DemoCore:
             except sqlite3.Error:
                 logger.warning("session scan deferred")
             try:
-                await asyncio.wait_for(self.stopping.wait(), timeout=60)
+                await asyncio.wait_for(
+                    self.stopping.wait(), timeout=5 if self.store.orphans else 60
+                )
             except TimeoutError:
                 pass
 
@@ -226,6 +243,8 @@ class DemoCore:
             return view
         if cmd.op == "sandbox":
             self.store.check_session(owner, cmd.sid)
+            if cmd.sid in self.store.orphans:
+                return {"state": "recovering"}
             return {"state": self.pool.status(cmd.sid) if self.pool else "unavailable"}
         if cmd.op == "sessions":
             return {"sessions": self.store.sessions(owner)}

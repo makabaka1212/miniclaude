@@ -274,8 +274,8 @@ def create_app(
                             return
                 if incoming.result()["type"] != "websocket.disconnect":
                     await ws.close(code=1008)
-        except IpcError:
-            await ws.close(code=1008)
+        except IpcError as exc:
+            await ws.close(code=1008 if exc.code in {401, 404, 410} else 1013)
         except (OSError, WebSocketDisconnect):
             return
         finally:

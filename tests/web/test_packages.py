@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import ssl
 import tarfile
 import zipfile
 from pathlib import Path
@@ -129,6 +130,33 @@ async def test_source_policy() -> None:
             with pytest.raises(Denied):
                 await source.prepare("python -m pip install six", 1)
             assert not connect.called
+
+
+# 功能：只读制品下载遇到传输中断时切换已核验地址，证书异常或内容不符时直接拒绝
+# 设计：模拟重复解析、首地址超时和次地址成功，并逐个验证不可重试的失败路径
+async def test_registry_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
+    content = b"fixture"
+    pkg = Package("npm", "fixture", "1.0.0", "/fixture.tgz", hashlib.sha256(content).hexdigest())
+    monkeypatch.setattr(packages, "CATALOG", (pkg,))
+    source = Registry()
+    addresses = [(0, 0, 0, 0, (ip, 443)) for ip in ("1.1.1.1", "1.1.1.1", "8.8.8.8")]
+    with (
+        patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=addresses),
+        patch.object(source, "download", new_callable=AsyncMock) as download,
+    ):
+        download.side_effect = [TimeoutError(), content]
+        assert (await source.prepare("npm i fixture", 12))["digest"] == pkg.digest
+        assert [call.args[1] for call in download.await_args_list] == ["1.1.1.1", "8.8.8.8"]
+        for bad, expected in (
+            (ssl.SSLCertVerificationError(), ssl.SSLError),
+            (ValueError("bad header"), ValueError),
+            (b"tampered", ValueError),
+        ):
+            download.reset_mock()
+            download.side_effect = [bad, content]
+            with pytest.raises(expected):
+                await source.prepare("npm i fixture", 12)
+            assert download.await_count == 1
 
 
 # 功能：只接收成功、长度确定且不超限的下载

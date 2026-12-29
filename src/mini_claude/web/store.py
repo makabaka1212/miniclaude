@@ -13,6 +13,7 @@ from typing import Any
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web import usage
 from mini_claude.web.quota import Quota
+from mini_claude.web.recovery import Writer, interruption, repair
 from mini_claude.web.workspace import Workspace
 
 SESSION_TTL = 24 * 3600
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS sessions(
     title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, purging INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS by_owner ON sessions(owner, updated DESC);
+CREATE TABLE IF NOT EXISTS sandbox_instances(
+    sid TEXT PRIMARY KEY REFERENCES sessions, instance TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS session_rules(
     sid TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE,
     tool TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('always_allow','always_deny')),
@@ -71,7 +75,16 @@ class DemoStore:
         self.quota = Quota.configured()
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
-        self.db = sqlite3.connect(root / "demo.sqlite3")
+        self.db = Writer(root)
+        try:
+            self.initialize()
+        except BaseException:
+            self.db.close()
+            raise
+
+    # 获得独占权后再迁移、登记遗留实例和恢复未提交轮次
+    def initialize(self) -> None:
+        root = self.root
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA + usage.SCHEMA)
         columns = {column[1] for column in self.db.execute("PRAGMA table_info(sessions)")}
@@ -88,8 +101,22 @@ class DemoStore:
                     "UPDATE sessions SET template='ember',updated=? WHERE sid=?",
                     (self.clock(), row["sid"]),
                 )
-        for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
+        self.orphans = dict(self.db.execute("SELECT sid,instance FROM sandbox_instances"))
+        for row in self.db.execute("SELECT rid,sid FROM runs WHERE status='running'").fetchall():
+            repair(root, row["sid"])
             self.finish(row["rid"], "interrupted")
+
+    # 启动前先登记，确认销毁后再清除，旧实例的迟到回执不能移除新记录
+    def track_instance(self, sid: str, instance: str, starting: bool) -> None:
+        with self.db:
+            if starting:
+                self.db.execute("INSERT INTO sandbox_instances VALUES(?,?)", (sid, instance))
+            else:
+                self.db.execute(
+                    "DELETE FROM sandbox_instances WHERE sid=? AND instance=?", (sid, instance)
+                )
+        if not starting and self.orphans.get(sid) == instance:
+            del self.orphans[sid]
 
     # 有效凭证延续原访客，陌生或已过期的值绝不用于注册
     def guest(self, token: str = "") -> str:
@@ -252,6 +279,13 @@ class DemoStore:
         for row in rows:
             counts = dict(row)
             run = {key: counts.pop(key) for key in ("rid", "question", "status", "answer")}
+            if run["status"] == "interrupted":
+                event = self.db.execute(
+                    "SELECT payload FROM events WHERE rid=? AND kind='run.interrupted'",
+                    (run["rid"],),
+                ).fetchone()
+                if event:
+                    run["recovery"] = json.loads(event[0]).get("recovery", "interrupted")
             runs.append({**run, "usage": counts})
         return runs
 
@@ -282,6 +316,8 @@ class DemoStore:
                 if old["question"] != question:
                     raise HandlerError(409, "REQUEST_CONFLICT")
                 return old["rid"], False
+            if self.orphans:
+                raise HandlerError(503, "RECOVERY_PENDING")
             if self.db.execute(
                 "SELECT 1 FROM runs WHERE sid=? AND status='running'", (sid,)
             ).fetchone():
@@ -326,7 +362,8 @@ class DemoStore:
                     "UPDATE sessions SET updated=? WHERE sid=(SELECT sid FROM runs WHERE rid=?)",
                     (now, rid),
                 )
-                self.append(rid, f"run.{status}", {})
+                data = {"recovery": interruption(self.db, rid)} if status == "interrupted" else {}
+                self.append(rid, f"run.{status}", data)
 
     # 历史补发与实时读取共用同一个查询，避免换流时漏事件
     def batch(self, rid: str, after: int) -> list[dict[str, Any]]:

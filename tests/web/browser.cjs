@@ -76,6 +76,7 @@ async function main() {
       { windowsHide: true, stdio: "pipe" },
     );
     let upstream;
+    let restarting = false;
     proxy = tls.createServer(
       { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
       (socket) => {
@@ -89,7 +90,11 @@ async function main() {
         });
         socket.on("error", () => socket.destroy());
         target.on("error", (error) => {
-          if (error.code !== "ECONNRESET") console.error(error.message);
+          if (
+            error.code !== "ECONNRESET" &&
+            !(restarting && error.code === "ECONNREFUSED")
+          )
+            console.error(error.message);
           socket.destroy();
         });
         socket.pipe(target).pipe(socket);
@@ -98,18 +103,21 @@ async function main() {
     proxy.listen(0, host);
     await once(proxy, "listening");
     const origin = "https://" + domain + ":" + proxy.address().port;
-    gateway = spawn(python, ["-X", "utf8", "-c", serverCode, root, origin], {
-      windowsHide: true,
-      env: { ...process.env, MINI_WEB_MAX_CONCURRENT_RUNS: "1" },
-      stdio: ["ignore", "pipe", "inherit"],
-    });
-    const [port] = await Promise.race([
-      once(gateway.stdout, "data"),
-      once(gateway, "exit").then(() => {
-        throw Error("gateway startup failed");
-      }),
-    ]);
-    upstream = Number(port.toString().trim());
+    async function launch() {
+      gateway = spawn(python, ["-X", "utf8", "-c", serverCode, root, origin], {
+        windowsHide: true,
+        env: { ...process.env, MINI_WEB_MAX_CONCURRENT_RUNS: "1" },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const [port] = await Promise.race([
+        once(gateway.stdout, "data"),
+        once(gateway, "exit").then(() => {
+          throw Error("gateway startup failed");
+        }),
+      ]);
+      upstream = Number(port.toString().trim());
+    }
+    await launch();
     browser = await chromium.launch({
       executablePath: process.env.CHROMIUM_PATH || undefined,
       args: [
@@ -141,6 +149,13 @@ async function main() {
     await verify(...pages, () => {
       for (const socket of connections) socket.destroy();
     });
+    await verifyRestart(pages[0], async () => {
+      restarting = true;
+      gateway.kill();
+      await once(gateway, "exit");
+      await launch();
+      restarting = false;
+    });
     if (process.env.MINI_TEST_SANDBOX === "1") await verifyCart(pages[0]);
     if (
       process.env.MINI_TEST_SANDBOX === "1" &&
@@ -165,6 +180,28 @@ async function main() {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
   }
+}
+
+// 在首次审批等待时终止测试服务，浏览器用原事件游标重连，旧审批必须消失。
+async function verifyRestart(page, restart) {
+  await page.getByRole("button", { name: /修复 Python 购物车/ }).click();
+  await page.locator("textarea:enabled").waitFor();
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page
+    .getByRole("group", { name: "工具审批" })
+    .getByLabel("完整 Bash 命令")
+    .waitFor();
+  await page.getByRole("button", { name: "仅允许本次" }).waitFor();
+  await restart();
+  await page.getByText(/本轮在等待审批时中断/).waitFor({ timeout: 20000 });
+  assert.equal(await page.locator(".approval").count(), 0);
+  await page.reload();
+  await page.locator(".tool-card").filter({ hasText: "审批已失效" }).waitFor();
+  assert.equal(await page.locator("article").count(), 1);
+  await page.context().clearCookies();
+  await page.reload();
+  await page.getByRole("button", { name: /修复 Python 购物车/ }).waitFor();
+  console.log("Interrupted approval and browser reconnection passed");
 }
 
 // 从窄屏演示进入真实作业，刷新写入审批后核对原断言、复测结果与历史追问。

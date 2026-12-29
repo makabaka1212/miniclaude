@@ -31,6 +31,7 @@ class SandboxPool:
         *,
         clock: Callable[[], float] = time.monotonic,
         idle_seconds: float = 600,
+        track: Callable[[str, str, bool], None] | None = None,
     ):
         if capacity < 1 or idle_seconds <= 0:
             raise ValueError("invalid pool settings")
@@ -38,6 +39,7 @@ class SandboxPool:
         self.capacity = capacity
         self.clock = clock
         self.idle_seconds = idle_seconds
+        self.track = track
         self.instances: dict[str, Instance] = {}
         self.active: set[str] = set()
         self.lock = asyncio.Lock()
@@ -104,6 +106,8 @@ class SandboxPool:
             async with asyncio.timeout(15):
                 response = await self.backend.run({"op": "stop", "instance": item.key})
             if response.get("stopped") is True:
+                if self.track:
+                    self.track(sid, item.key, False)
                 del self.instances[sid]
                 return True
         except (OSError, ValueError, TimeoutError):
@@ -140,6 +144,8 @@ class SandboxPool:
                 if not await self.stop_locked(victim, self.instances[victim]):
                     return None
             item = Instance(secrets.token_hex(16), budget)
+            if self.track:
+                self.track(sid, item.key, True)
             self.instances[sid] = item
             try:
                 reply = await self.backend.run(

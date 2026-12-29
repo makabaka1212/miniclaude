@@ -50,7 +50,7 @@ class SandboxClient:
             writer.write(json.dumps(job).encode() + b"\n")
             await writer.drain()
             response: dict[str, Any] = json.loads(await reader.readline())
-            if key and not response.get("stopped"):
+            if key and job.get("op") != "stop" and not response.get("stopped"):
                 self.connections[key] = (reader, writer)
                 keep = True
             return response

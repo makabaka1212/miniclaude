@@ -55,6 +55,8 @@ class Limits:
             "--pull=never",
             "--name",
             name,
+            "--label",
+            "mini.claude.instance=" + name,
             "--runtime",
             self.runtime,
             "-i",
@@ -108,7 +110,9 @@ class Broker:
         async with self.lifecycle:
             if key in self.workers or len(self.workers) >= capacity:
                 return {"error": "unavailable"}
-            name = "mini-job-" + secrets.token_hex(16)
+            if not re.fullmatch("[a-f0-9]{32}", key):
+                raise ValueError
+            name = "mini-job-" + key
             process = await asyncio.create_subprocess_exec(
                 *self.limits.argv(name, budget),
                 stdin=asyncio.subprocess.PIPE,
@@ -137,12 +141,30 @@ class Broker:
                 process.kill()
                 await process.wait()
 
+    # 即使执行服务也曾重启，仍按名称和专用标签查证容器，只通过完整容器编号删除
+    async def confirm_stopped(self, name: str) -> bool:
+        query = ("ps", "-aq", "--no-trunc", "--filter", "name=^/" + name + "$")
+        code, data = await self.docker(*query)
+        if code or not data.strip():
+            return not code
+        identifier = data.strip()
+        if not re.fullmatch(rb"[a-f0-9]{64}", identifier):
+            return False
+        code, managed = await self.docker(*query, "--filter", "label=mini.claude.instance=" + name)
+        if code or managed.strip() != identifier:
+            return False
+        await self.docker("rm", "-f", identifier.decode("ascii"))
+        code, data = await self.docker(*query)
+        return not code and not data.strip()
+
     # 正常关闭输入让容器自行退出，必要时强制清理，确认销毁后再删除登记
     async def stop(self, key: str) -> bool:
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+            return False
         async with self.lifecycle:
             worker = self.workers.get(key)
             if not worker:
-                return True
+                return await self.confirm_stopped("mini-job-" + key)
             proc = worker.process
             if proc.stdin:
                 proc.stdin.close()
@@ -151,12 +173,9 @@ class Broker:
             except TimeoutError:
                 if proc.returncode is None:
                     proc.kill()
-                await self.docker("rm", "-f", worker.name)
                 await asyncio.wait_for(proc.wait(), 3)
-            code, data = await self.docker("ps", "-aq", "--filter", "name=^/" + worker.name + "$")
-            if code or data.strip():
-                if code or (await self.docker("rm", "-f", worker.name))[0]:
-                    return False
+            if not await self.confirm_stopped(worker.name):
+                return False
             del self.workers[key]
             return True
 
@@ -263,6 +282,10 @@ class Broker:
                 ):
                     return
                 if key is None and op == "start":
+                    if not isinstance(job.get("instance"), str) or not re.fullmatch(
+                        "[a-f0-9]{32}", job["instance"]
+                    ):
+                        return
                     key = job["instance"]
                 elif key is None and op not in {None, "stop"}:
                     return
@@ -286,7 +309,7 @@ class Broker:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             writer.close()
-            if key:
+            if key and key in self.workers:
                 await self.stop(key)
 
 

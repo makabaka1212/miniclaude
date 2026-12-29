@@ -23,6 +23,7 @@ type Usage = {
   output_tokens: number;
 };
 type Run = {
+  recovery?: string;
   rid: string;
   question: string;
   answer: string;
@@ -91,6 +92,7 @@ function Mark() {
 }
 
 const errors: Record<string, string> = {
+  RECOVERY_PENDING: "正在核对上次运行的沙箱，输入已保留。请稍后重试。",
   SESSION_EXPIRED: "此会话已过期，请刷新列表或新建会话。",
   NOT_FOUND: "记录已清理或不可访问，请刷新列表。",
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
@@ -125,6 +127,7 @@ async function api(url: string, body?: object) {
 }
 
 const sandboxLabels: Record<string, string> = {
+  recovering: "正在清理上次运行",
   unavailable: "未配置",
   stopped: "已停止",
   starting: "启动中",
@@ -133,6 +136,14 @@ const sandboxLabels: Record<string, string> = {
   idle: "空闲",
   stopping: "停止中",
   stop_failed: "停止失败",
+};
+
+const recoveryLabels: Record<string, string> = {
+  waiting: "本轮在等待审批时中断。原审批已失效，待审批操作未执行。",
+  completed: "本轮回答中断。已有操作完成，请核对执行记录和当前文件后再继续。",
+  uncertain:
+    "本轮中断，部分操作结果待核对。请先检查当前工作区，系统不会自动重试。",
+  interrupted: "本轮已中断。可查看已记录的执行过程，继续追问。",
 };
 
 function SandboxStatus({ sid, busy }: { sid: string; busy: boolean }) {
@@ -864,7 +875,9 @@ function App() {
                       ? "已保存"
                       : r.status === "running"
                         ? "执行中"
-                        : ""}
+                        : r.status === "interrupted"
+                          ? "已中断"
+                          : "未完成"}
                   </small>
                   <button
                     className="review"
@@ -905,7 +918,7 @@ function App() {
                   <p className="answer">
                     {r.answer ||
                       (r.status === "interrupted"
-                        ? "本轮因服务重启而中断，请重新发送。"
+                        ? recoveryLabels[r.recovery || "interrupted"]
                         : "本轮未完成，请检查模型配置或网络后重试。")}
                   </p>
                 )}

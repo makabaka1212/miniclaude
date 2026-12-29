@@ -110,8 +110,22 @@ class Registry:
         ips = [ipaddress.ip_address(row[4][0]) for row in addresses]
         if not ips or any(not ip.is_global or ip.is_multicast for ip in ips):
             raise Denied
+        candidates = list(dict.fromkeys(map(str, ips)))[:3]
+        for address in candidates[:-1]:
+            try:
+                async with asyncio.timeout(4):
+                    return await self.download(package, address)
+            except ssl.SSLError:
+                raise
+            except (OSError, asyncio.IncompleteReadError):
+                continue
+        return await self.download(package, candidates[-1])
+
+    # 仅在命令下发前对已验证的地址发起只读下载，所有尝试共用外层截止时间
+    async def download(self, package: Package, address: str) -> bytes:
+        host = package.host
         reader, writer = await asyncio.open_connection(
-            str(ips[0]), 443, ssl=ssl.create_default_context(), server_hostname=host, limit=16384
+            address, 443, ssl=ssl.create_default_context(), server_hostname=host, limit=16384
         )
         try:
             writer.write(

@@ -58,7 +58,7 @@ export type Trace = {
   run_id: string;
   seq: number;
   type: string;
-  data: {
+  data: Partial<Review> & {
     token?: string;
     path?: string;
     summary?: string;
@@ -86,6 +86,8 @@ export type Trace = {
 type Call = {
   start: Trace;
   end?: Trace;
+  authorized?: boolean;
+  requested?: boolean;
   decision?: string;
   review?: Review;
   text: string;
@@ -123,7 +125,7 @@ const failures: Record<string, string> = {
   write_failed: "写入失败，请检查文件权限和可用空间",
   stale_file: "文件已变化，需要重新审批",
   unavailable: "隔离执行服务不可用，命令未执行",
-  unknown_result: "执行结果未知，未自动重试",
+  unknown_result: "结果待核对，请先检查工作区，未自动重试",
   snapshot_failed: "项目超限或包含不支持的文件，未执行",
   sync_failed: "未能同步工作区",
   command_timeout: "命令超时",
@@ -152,6 +154,15 @@ export function timeline(events: Trace[]) {
     }
     const call = calls.get(id);
     if (!call) continue;
+    if (type === "permission.requested") {
+      call.requested = true;
+      call.review = {
+        ...data,
+        path: data.path || ".",
+        scope: data.scope || "",
+      };
+    }
+    if (type === "permission.granted") call.authorized = true;
     if (data.decision) call.decision = data.decision;
     if (data.review) call.review = data.review;
     if (type === "tool.call_finished" || type === "tool.call_failed")
@@ -163,6 +174,11 @@ export function timeline(events: Trace[]) {
 function info(call: Call, busy: boolean) {
   const { start, end, decision } = call;
   const name = start.data.tool_name || "unknown";
+  const uncertain =
+    !end &&
+    !busy &&
+    call.authorized &&
+    (name === "bash" || name === "write_file");
   const failed = end?.type === "tool.call_failed";
   const status = failed
     ? decision === "timeout"
@@ -174,7 +190,11 @@ function info(call: Call, busy: boolean) {
       ? "完成"
       : busy
         ? "进行中"
-        : "已中断";
+        : uncertain
+          ? "结果待核对"
+          : call.requested && !decision
+            ? "审批已失效"
+            : "已中断";
   return {
     id: "call-" + start.run_id + "-" + start.seq,
     name,
@@ -182,7 +202,7 @@ function info(call: Call, busy: boolean) {
     failed,
     status,
     summary: [start.data.path, end?.data.summary].filter(Boolean).join(" · "),
-    state: failed ? "fail" : end ? "ok" : "",
+    state: failed || uncertain ? "fail" : end ? "ok" : "",
   };
 }
 
@@ -244,7 +264,9 @@ export function ToolCards({
               </>
             )}
             {decision && <p>{rules[decision] || "已处理"}</p>}
-            {call.review && <ReviewBody item={call.review} />}
+            {call.review && (!busy || decision) && (
+              <ReviewBody item={call.review} />
+            )}
             {end?.data.notice && <p>{end.data.notice}</p>}
             {!!end?.data.changed?.length &&
               (end.data.changed.length > 5 ? (
