@@ -203,6 +203,7 @@ async def test_tool_boundary(tmp_path: Path) -> None:
         "list_dir",
         "check_project",
         "write_file",
+        "bash",
     }
     for path in (".env", "../README.md", "/tmp/README.md", "C:/README.md"):
         with pytest.raises(ValidationError):

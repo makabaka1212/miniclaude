@@ -1,0 +1,11 @@
+services:
+  core:
+    environment:
+      MINI_SANDBOX_SOCKET: /run/mini-sandbox/execute.sock
+    volumes:
+      - type: bind
+        source: ${MINI_SANDBOX_DIR:-/run/miniclaude-sandbox}
+        target: /run/mini-sandbox
+        read_only: true
+        bind:
+          create_host_path: false

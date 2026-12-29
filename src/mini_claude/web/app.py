@@ -16,6 +16,7 @@ from mini_claude.core.transport.socket_client import IpcError, SocketClient
 from mini_claude.core.transport.socket_server import SocketServer
 from mini_claude.web.core import Approval, CreateSession, DemoCore, Submit
 from mini_claude.web.model import open_model
+from mini_claude.web.sandbox import Executor
 from mini_claude.web.store import GUEST_TTL
 
 HOST = "127.0.0.1"
@@ -58,6 +59,7 @@ def create_app(
     remote_host: str | None = None,
     key_file: Path | None = None,
     origin: str = ORIGIN,
+    executor: Executor | None = None,
 ) -> FastAPI:
     if remote_host and not key_file:
         raise ValueError("remote Core requires an RPC key file")
@@ -81,7 +83,7 @@ def create_app(
         await server.start()
         try:
             async with open_model(mode, env_file, delay=delay) as runtime:
-                core = DemoCore(root, key, timeout=timeout, runtime=runtime)
+                core = DemoCore(root, key, timeout=timeout, runtime=runtime, executor=executor)
                 server.register("demo.request", core.dispatch)
                 try:
                     yield

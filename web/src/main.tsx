@@ -288,12 +288,23 @@ function ApprovalCard({
     >
       <strong>
         <Icon i="lock" />
-        {item.tool === "write_file" ? (item.create ? "允许创建" : "允许修改") : "允许检查"} {item.path} 吗？
+        {item.tool === "bash" ? (
+          "允许执行 Bash 命令吗？"
+        ) : (
+          <>
+            {item.tool === "write_file"
+              ? item.create
+                ? "允许创建"
+                : "允许修改"
+              : "允许检查"}{" "}
+            {item.path} 吗？
+          </>
+        )}
       </strong>
       <p>
         {item.tool} · {item.scope}
       </p>
-      <ReviewBody item={item}/>
+      <ReviewBody item={item} />
       <div>
         {decisions.map(([value, label, key], index) => (
           <button
@@ -591,7 +602,10 @@ function App() {
       setPending((current) => (current?.aid === pending.aid ? null : current));
     } catch (e) {
       if (selection.current === sid) {
-        if (e instanceof Error && [errors.APPROVAL_EXPIRED, errors.APPROVAL_STALE].includes(e.message))
+        if (
+          e instanceof Error &&
+          [errors.APPROVAL_EXPIRED, errors.APPROVAL_STALE].includes(e.message)
+        )
           setPending((current) =>
             current?.aid === pending.aid ? null : current,
           );
@@ -780,7 +794,7 @@ function App() {
                       <p className="answer">
                         {text ||
                           (denied
-                            ? "已拒绝检查，正在整理可用信息…"
+                            ? "已拒绝操作，正在整理可用信息…"
                             : "正在分析项目…")}
                         <em />
                       </p>
@@ -913,7 +927,20 @@ function App() {
             busy={selected.status === "running"}
           />
         )}
-        {sid && <Files key={sid + events.filter(e => e.type === "tool.call_finished" && e.data.tool_name === "write_file").length} sid={sid} />}
+        {sid && (
+          <Files
+            key={
+              sid +
+              events.filter(
+                (e) =>
+                  (e.type === "tool.call_finished" &&
+                    e.data.tool_name === "write_file") ||
+                  e.data.changed?.length,
+              ).length
+            }
+            sid={sid}
+          />
+        )}
       </aside>
     </div>
   );

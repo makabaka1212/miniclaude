@@ -20,6 +20,7 @@ from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.runner import AgentRunner
 from mini_claude.web.demo import DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
+from mini_claude.web.sandbox import Executor, SandboxClient
 from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
 from mini_claude.web.usage import UsageLedger
@@ -107,6 +108,7 @@ class DemoCore:
         key: str,
         *,
         runtime: RuntimeModel,
+        executor: Executor | None = None,
         timeout: float = 60,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -117,6 +119,8 @@ class DemoCore:
         self.timeout = timeout
         self.clock = clock
         self.runtime = runtime
+        socket_path = os.getenv("MINI_SANDBOX_SOCKET")
+        self.executor = executor or (SandboxClient(socket_path) if socket_path else None)
         self.provider = runtime.provider
         if isinstance(self.provider, AnthropicProvider):
             ledger = UsageLedger(self.store.db, deepseek=runtime.deepseek)
@@ -285,7 +289,9 @@ class DemoCore:
                 provider=self.provider,
                 extra_handlers=[capture],
                 permission_manager=permissions,
-                isolated_tools=partial(demo_tools, workspace=project, writer=writer),
+                isolated_tools=partial(
+                    demo_tools, workspace=project, writer=writer, executor=self.executor
+                ),
                 isolated_session_id=sid,
                 runs_dir=self.store.root / "sessions" / sid / "runs",
             )

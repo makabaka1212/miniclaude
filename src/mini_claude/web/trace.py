@@ -12,6 +12,7 @@ MAX_PREVIEW = 4096
 _FIELDS = {
     "read_file": ("path",),
     "write_file": ("path",),
+    "bash": (),
     "list_dir": ("path",),
     "check_project": ("path",),
     "task_create": ("subject", "description", "blocked_by"),
@@ -26,6 +27,16 @@ _SECRET = re.compile(
 )
 _HOST_PATH = re.compile(r"""(?<![\w./])(?:[A-Za-z]:[\\/]|\\\\|/)[^\s'"<>]*""")
 _HIDDEN = re.compile(r"(?is)<(think|thinking|system)>.*?(?:</\1>|$)")
+
+
+# 审批必须能原样显示，不能隐藏一部分命令或变更后仍让访客授权
+def sensitive_review(review: dict[str, Any]) -> bool:
+    text = "\n".join(str(review.get(key, "")) for key in ("command", "path", "diff"))
+    return bool(
+        _SECRET.search(text)
+        or _HIDDEN.search(text)
+        or any(line in text for line in SYSTEM.splitlines() if line)
+    )
 
 
 # 仅对网页展示文本脱敏，不改变 Agent 的结构化上下文
@@ -101,6 +112,24 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
     }
     if "elapsed_ms" in raw:
         data["elapsed_ms"] = raw["elapsed_ms"]
+    if name == "bash" and (
+        raw["type"] == "tool.call_finished"
+        or raw.get("error_class") in {"command_failed", "command_timeout", "sync_failed"}
+    ):
+        receipt = json.loads(raw.get("output", raw.get("error_message", "")))
+        data.update(
+            elapsed_ms=receipt["elapsed_ms"],
+            exit_code=receipt["exit_code"],
+            summary=f"退出码 {receipt['exit_code']}",
+            truncated=receipt["truncated"],
+            changed=[visible(path) for path in receipt.get("changed", [])],
+            result=visible(receipt["output"]),
+        )
+        if "notice" in receipt:
+            data["notice"] = receipt["notice"]
+        if raw["type"] == "tool.call_failed":
+            data["error_class"] = raw["error_class"]
+        return data
     if raw["type"] == "tool.call_failed":
         error = raw["error_class"]
         data["error_class"] = (
@@ -108,6 +137,9 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
             if error
             in {
                 "permission_denied",
+                "unavailable",
+                "unknown_result",
+                "snapshot_failed",
                 "timeout",
                 "invalid_path",
                 "not_found",
@@ -119,7 +151,7 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
             }
             else "runtime_error"
         )
-    elif name in _FIELDS and raw["type"] == "tool.call_started":
+    elif name in _FIELDS and name != "bash" and raw["type"] == "tool.call_started":
         params = arguments(name, raw["params"])
         if "path" in params:
             data["path"] = params["path"]

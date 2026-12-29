@@ -141,6 +141,8 @@ async def invoke_tool(
                 elapsed(),
             )
 
+    # 隔离执行器自行管理命令时限，外层超时给容器启动和清理预留时间
+    timeout = getattr(tool, "execution_timeout", timeout)
     for attempt in range(1, _MAX_RETRIES + 2):
         error_class: str | None = None
         error_message: str | None = None

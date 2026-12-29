@@ -18,6 +18,7 @@ from mini_claude.core.task.manager import TaskManager
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 from mini_claude.core.tools.registry import ToolRegistry
+from mini_claude.web.sandbox import Bash, BashParams, Executor
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
 from mini_claude.web.write import WriteFile
@@ -102,13 +103,20 @@ class CheckProject(WorkspaceTool):
     input_schema = CheckParams.model_json_schema()
 
 
-# 空白项目只注册自动工具，示例另有独立的配置检查审批演示
-def demo_tools(manager: TaskManager, *, workspace: Workspace, writer: WriteFile) -> ToolRegistry:
+# 所有工具绑定当前会话，Bash 不复用终端的宿主机执行器
+def demo_tools(
+    manager: TaskManager,
+    *,
+    workspace: Workspace,
+    writer: WriteFile,
+    executor: Executor | None = None,
+) -> ToolRegistry:
     registry = ToolRegistry()
     for tool in (
         DemoRead(workspace),
         DemoList(workspace),
         writer,
+        Bash(workspace, executor),
         TaskCreateTool(manager),
         TaskGetTool(manager),
         TaskListTool(manager),
@@ -155,7 +163,7 @@ class DemoPermissions(PermissionManager):
     def _apply_response(self, decision: str, session_id: str, tool_name: str) -> bool:
         return session_id == self.session_id and decision in ("allow_once", "always_allow")
 
-    # 自动允许浏览与任务操作，配置检查单独询问
+    # 自动允许浏览与任务操作，对每种需审批的工具提供完整审阅内容
     async def check_and_wait(
         self,
         tool_use_id: str,
@@ -175,6 +183,16 @@ class DemoPermissions(PermissionManager):
             "read_file",
         }:
             return True, "auto_allow"
+        if tool_name == "bash":
+            command = BashParams.model_validate(params)
+            self.review = {
+                "path": ".",
+                "command": command.command,
+                "timeout": command.timeout,
+                "scope": "命令可直接创建、修改或删除当前工作区的文件，"
+                "即使已拒绝写文件工具。沙箱默认断网。",
+            }
+            return await self.request(tool_use_id, tool_name, params, session_id, event_emitter)
         if tool_name == "write_file" and self.writer:
             while True:
                 try:
@@ -196,7 +214,7 @@ class DemoPermissions(PermissionManager):
         }
         return await self.request(tool_use_id, tool_name, params, session_id, event_emitter)
 
-    # 写入和检查分别采用对应工具的会话授权
+    # 检查、写入和命令分别采用对应工具的会话授权
     async def request(
         self,
         tool_use_id: str,
@@ -205,6 +223,11 @@ class DemoPermissions(PermissionManager):
         session_id: str,
         event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> tuple[bool, str]:
+        from mini_claude.web.trace import sensitive_review
+
+        if sensitive_review(self.review):
+            self.review = {}
+            return False, "sensitive_review"
         rule = self.store.rule(session_id, tool_name)
         if rule:
             return (

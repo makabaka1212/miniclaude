@@ -4,19 +4,51 @@ export type Review = {
   create?: boolean;
   diff?: string;
   bytes?: number;
+  command?: string;
+  timeout?: number;
 };
 
 export function ReviewBody({ item }: { item: Review }) {
+  if (item.command != null)
+    return (
+      <section className="review-body">
+        <small>
+          工作目录 {item.path}（项目根目录） · 超时 {item.timeout} 秒
+        </small>
+        <pre tabIndex={0} aria-label="完整 Bash 命令">
+          {item.command}
+        </pre>
+      </section>
+    );
   if (item.diff == null) return null;
   return (
     <section className="review-body">
-      <small>{item.create ? "新建文件" : "修改文件"} · {item.path} · {item.bytes} 字节</small>
+      <small>
+        {item.create ? "新建文件" : "修改文件"} · {item.path} · {item.bytes}{" "}
+        字节
+      </small>
       <pre className="diff" tabIndex={0} aria-label="完整文件差异">
-        {item.diff ? item.diff.split("\n").map((line,i) => (
-          <span key={i} className={i<2 ? "meta" : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : ""}>
-            {line.replaceAll("\r","␍")}{"\n"}
-          </span>
-        )) : item.create ? "新建空文件" : "内容无变化"}
+        {item.diff
+          ? item.diff.split("\n").map((line, i) => (
+              <span
+                key={i}
+                className={
+                  i < 2
+                    ? "meta"
+                    : line.startsWith("+")
+                      ? "addition"
+                      : line.startsWith("-")
+                        ? "deletion"
+                        : ""
+                }
+              >
+                {line.replaceAll("\r", "␍")}
+                {"\n"}
+              </span>
+            ))
+          : item.create
+            ? "新建空文件"
+            : "内容无变化"}
       </pre>
     </section>
   );
@@ -37,6 +69,9 @@ export type Trace = {
     tool_name?: string;
     tool_use_id?: string;
     elapsed_ms?: number;
+    exit_code?: number;
+    changed?: string[];
+    notice?: string;
     decision?: string;
     review?: Review;
     task?: { id: number; subject: string; status: string };
@@ -60,6 +95,7 @@ const labels: Record<string, string> = {
   read_file: "读取文件",
   check_project: "检查项目配置",
   write_file: "写入文件",
+  bash: "执行 Bash",
 };
 const rules: Record<string, string> = {
   allow_once: "仅允许本次",
@@ -70,6 +106,7 @@ const rules: Record<string, string> = {
   session_deny: "沿用会话拒绝",
   timeout: "审批超时",
   invalid_target: "目标不可安全写入",
+  sensitive_review: "提案包含敏感内容，已阻止",
 };
 const failures: Record<string, string> = {
   permission_denied: "已拒绝",
@@ -81,6 +118,12 @@ const failures: Record<string, string> = {
   rate_limited: "工具调用受限",
   write_failed: "写入失败，请检查文件权限和可用空间",
   stale_file: "文件已变化，需要重新审批",
+  unavailable: "隔离执行服务不可用，命令未执行",
+  unknown_result: "执行结果未知，未自动重试",
+  snapshot_failed: "项目超限或包含不支持的文件，未执行",
+  sync_failed: "未能同步工作区",
+  command_timeout: "命令超时",
+  command_failed: "命令失败",
 };
 
 // 一轮内按调用编号配对。保留工具前的文本，末段由持久化回答校准。
@@ -115,8 +158,9 @@ function info(call: Call, busy: boolean) {
   const status = failed
     ? decision === "timeout"
       ? "审批超时"
-      : decision === "invalid_target" ? "目标不可安全写入"
-      : failures[end.data.error_class || ""] || "执行失败"
+      : decision === "invalid_target"
+        ? "目标不可安全写入"
+        : failures[end.data.error_class || ""] || "执行失败"
     : end
       ? "完成"
       : busy
@@ -149,7 +193,11 @@ export function ToolCards({
     return (
       <div key={id}>
         {call.text && <p className="answer">{call.text}</p>}
-        <details id={id} className={"tool-card " + state}>
+        <details
+          id={id}
+          className={"tool-card " + state}
+          open={end?.data.exit_code != null || undefined}
+        >
           <summary>
             <span>
               {label} {summary && <code>{summary}</code>}
@@ -160,13 +208,21 @@ export function ToolCards({
             </small>
           </summary>
           <div className="tool-body">
-            <small>
-              {name} · 参数{start.data.arguments_truncated && "（已截断）"}
-            </small>
-            <pre>{start.data.arguments ?? "旧记录未保存参数"}</pre>
+            {name !== "bash" && (
+              <>
+                <small>
+                  {name} · 参数{start.data.arguments_truncated && "（已截断）"}
+                </small>
+                <pre>{start.data.arguments ?? "旧记录未保存参数"}</pre>
+              </>
+            )}
             {decision && <p>{rules[decision] || "已处理"}</p>}
             {call.review && <ReviewBody item={call.review} />}
-            {end && !failed && (
+            {end?.data.notice && <p>{end.data.notice}</p>}
+            {!!end?.data.changed?.length && (
+              <p>文件变更 · {end.data.changed.join("、")}</p>
+            )}
+            {end && (!failed || end.data.exit_code != null) && (
               <>
                 <small>工具输出{end.data.truncated && "（已截断）"}</small>
                 <pre>
