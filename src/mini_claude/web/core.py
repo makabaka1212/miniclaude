@@ -20,8 +20,9 @@ from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.runner import AgentRunner
 from mini_claude.web.cart import GUIDE
 from mini_claude.web.demo import DemoPermissions, demo_tools
+from mini_claude.web.lifecycle import Executor, SandboxPool
 from mini_claude.web.model import SYSTEM, RuntimeModel
-from mini_claude.web.sandbox import Executor, SandboxClient
+from mini_claude.web.sandbox import SandboxClient
 from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
 from mini_claude.web.usage import UsageLedger
@@ -63,6 +64,7 @@ class DemoCommand(BaseModel):
         "sessions",
         "templates",
         "files",
+        "sandbox",
         "create",
         "history",
         "submit",
@@ -122,6 +124,11 @@ class DemoCore:
         self.runtime = runtime
         socket_path = os.getenv("MINI_SANDBOX_SOCKET")
         self.executor = executor or (SandboxClient(socket_path) if socket_path else None)
+        self.pool = (
+            SandboxPool(self.executor, self.store.max_concurrent_runs, clock=clock)
+            if self.executor and getattr(type(self.executor), "managed", False) is True
+            else None
+        )
         self.provider = runtime.provider
         if isinstance(self.provider, AnthropicProvider):
             ledger = UsageLedger(self.store.db, deepseek=runtime.deepseek)
@@ -136,6 +143,8 @@ class DemoCore:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.pool:
+            await self.pool.close()
         self.store.db.close()
 
     # 绝对截止时间独立于事件回放，过期后立即撤回待办并唤醒工具循环
@@ -162,6 +171,9 @@ class DemoCore:
             return {"templates": TEMPLATES}
         if cmd.op == "files":
             return self.store.check_session(owner, cmd.sid).view(cmd.path)
+        if cmd.op == "sandbox":
+            self.store.check_session(owner, cmd.sid)
+            return {"state": self.pool.status(cmd.sid) if self.pool else "unavailable"}
         if cmd.op == "sessions":
             return {"sessions": self.store.sessions(owner)}
         if cmd.op == "create":
@@ -175,6 +187,8 @@ class DemoCore:
                 owner, cmd.sid, cmd.message.client_msg_id, cmd.message.content
             )
             if fresh:
+                if self.pool:
+                    self.pool.pin(cmd.sid)
                 self.tasks[rid] = asyncio.create_task(
                     self.execute(owner, cmd.sid, rid, cmd.message.content)
                 )
@@ -291,7 +305,10 @@ class DemoCore:
                 extra_handlers=[capture],
                 permission_manager=permissions,
                 isolated_tools=partial(
-                    demo_tools, workspace=project, writer=writer, executor=self.executor
+                    demo_tools,
+                    workspace=project,
+                    writer=writer,
+                    executor=self.pool.bind(sid) if self.pool else self.executor,
                 ),
                 isolated_session_id=sid,
                 runs_dir=self.store.root / "sessions" / sid / "runs",
@@ -315,5 +332,7 @@ class DemoCore:
             logger.error("demo run failed rid=%s", rid)
             self.store.finish(rid, "failed")
         finally:
+            if self.pool:
+                self.pool.release(sid)
             self.pending.pop(rid, None)
             self.tasks.pop(rid, None)

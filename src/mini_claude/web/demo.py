@@ -19,7 +19,8 @@ from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 from mini_claude.core.tools.registry import ToolRegistry
 from mini_claude.web.cart import GUIDE, cart_step
-from mini_claude.web.sandbox import Bash, BashParams, Executor
+from mini_claude.web.lifecycle import Executor
+from mini_claude.web.sandbox import Bash, BashParams
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
 from mini_claude.web.write import WriteFile

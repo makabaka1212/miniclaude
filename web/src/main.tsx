@@ -119,6 +119,49 @@ async function api(url: string, body?: object) {
   return result;
 }
 
+const sandboxLabels: Record<string, string> = {
+  unavailable: "未配置",
+  stopped: "已停止",
+  starting: "启动中",
+  running: "执行中",
+  ready: "就绪",
+  idle: "空闲",
+  stopping: "停止中",
+  stop_failed: "停止失败",
+};
+
+function SandboxStatus({ sid, busy }: { sid: string; busy: boolean }) {
+  const [state, setState] = useState("");
+  useEffect(() => {
+    let closed = false;
+    let timer = 0;
+    async function refresh() {
+      let next = "";
+      try {
+        next = (await api("/sessions/" + sid + "/sandbox")).state;
+      } catch {
+        next = "unknown";
+      }
+      if (closed) return;
+      setState(next);
+      timer = window.setTimeout(
+        refresh,
+        busy ? 350 : next === "idle" ? 5000 : 15000,
+      );
+    }
+    void refresh();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, [sid, busy]);
+  return (
+    <span className="flag" role="status">
+      沙箱 · {sandboxLabels[state] ?? "连接中"}
+    </span>
+  );
+}
+
 function UsageDetails({ usage, busy }: { usage?: Usage; busy: boolean }) {
   if (!usage?.calls) return null;
   return (
@@ -692,7 +735,11 @@ function App() {
           </button>
           <Icon i="folder" />
           {sid ? template?.name || "空白工作区" : "新建会话"}{" "}
-          <span className="flag">独立工作区</span>
+          {sid ? (
+            <SandboxStatus key={sid} sid={sid} busy={busy} />
+          ) : (
+            <span className="flag">独立工作区</span>
+          )}
           <span className="connection">
             <i />
             {link}

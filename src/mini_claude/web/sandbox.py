@@ -9,12 +9,13 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.web.cart import check_cart
+from mini_claude.web.lifecycle import Executor
 from mini_claude.web.workspace import Workspace, inspect_path, parts
 
 FRAME = 6 * 1024 * 1024
@@ -23,29 +24,37 @@ MAX_ENTRIES = 512
 Files = dict[str, str | None]
 
 
-class Executor(Protocol):
-    # 服务端注入执行接口，浏览器和模型不能选择实现
-    async def run(self, job: dict[str, Any]) -> dict[str, Any]: ...
-
-
 class SandboxClient:
-    # 只使用部署时配置的内部服务套接字
+    managed = True
+
+    # 每个沙箱持有一条独立内部连接，Core 退出或断线后由执行服务回收
     def __init__(self, path: str) -> None:
         self.path = path
+        self.connections: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
 
-    # 无回执时关闭连接，不重复发送命令
+    # 连接中断时不能对未知状态的命令自动重发
     async def run(self, job: dict[str, Any]) -> dict[str, Any]:
         if sys.platform == "win32":
             raise OSError("requires a Unix socket")
-        reader, writer = await asyncio.open_unix_connection(self.path, limit=FRAME)
+        key = job.get("instance", "")
+        if key in self.connections:
+            reader, writer = self.connections[key]
+        else:
+            reader, writer = await asyncio.open_unix_connection(self.path, limit=FRAME)
+        keep = False
         try:
             writer.write(json.dumps(job).encode() + b"\n")
             await writer.drain()
             response: dict[str, Any] = json.loads(await reader.readline())
+            if key and not response.get("stopped"):
+                self.connections[key] = (reader, writer)
+                keep = True
             return response
         finally:
-            writer.close()
-            await writer.wait_closed()
+            if not keep:
+                self.connections.pop(key, None)
+                writer.close()
+                await writer.wait_closed()
 
 
 # 对两端传入的目录结构使用同一组边界，杜绝路径别名和大小写覆盖

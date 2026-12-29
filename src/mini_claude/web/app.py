@@ -15,8 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from mini_claude.core.transport.socket_client import IpcError, SocketClient
 from mini_claude.core.transport.socket_server import SocketServer
 from mini_claude.web.core import Approval, CreateSession, DemoCore, Submit
+from mini_claude.web.lifecycle import Executor
 from mini_claude.web.model import open_model
-from mini_claude.web.sandbox import Executor
 from mini_claude.web.store import GUEST_TTL
 
 HOST = "127.0.0.1"
@@ -186,6 +186,11 @@ def create_app(
     # 旧客户端不带请求体时仍获得原示例
     async def create(request: Request, project: CreateSession = CreateSession()) -> dict[str, Any]:
         return await rpc(request, "create", template=project.template)
+
+    @app.get("/api/sessions/{sid}/sandbox")
+    # 只返回当前访客所属会话的执行状态，不访问容器或续期
+    async def sandbox(request: Request, sid: str) -> dict[str, Any]:
+        return await rpc(request, "sandbox", sid=sid)
 
     @app.get("/api/sessions/{sid}/files")
     # 直接只读浏览会话工作区，不占用运行名额

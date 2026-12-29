@@ -1,4 +1,4 @@
-"""单次命令容器的入口。只有普通项目文件和受限输出能离开容器。"""
+"""会话容器的入口。只有普通项目文件和受限输出能离开容器。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -97,7 +98,22 @@ def run() -> None:
     # 禁止非特权子进程通过 proc 重新打开控制通道
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
         raise SystemExit(125)
-    request = json.loads(sys.stdin.buffer.read(6 * 1024 * 1024))
+    print('{"started":true}', flush=True)
+    while line := sys.stdin.buffer.readline(6 * 1024 * 1024 + 1):
+        if not line.endswith(b"\n"):
+            raise ValueError
+        request = json.loads(line)
+        execute(request)
+        del request
+
+
+# 命令之间清空执行副本，以 Core 已提交的持久工作区为准
+def execute(request: dict) -> None:
+    for path in ROOT.iterdir():
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
     materialize(request["files"])
     start = time.monotonic()
     timeout = min(120, max(1, int(request["timeout"])))
@@ -162,7 +178,7 @@ def run() -> None:
             result["files"] = snapshot()
         except (ValueError, OSError):
             pass
-    print(json.dumps(result, ensure_ascii=True))
+    print(json.dumps(result, ensure_ascii=True), flush=True)
 
 
 if __name__ == "__main__":

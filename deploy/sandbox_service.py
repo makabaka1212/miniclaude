@@ -1,4 +1,4 @@
-"""可信执行服务。单独部署在可访问容器运行时的机器，Core 只能提交单次作业。"""
+"""可信执行服务。单独部署在可访问容器运行时的机器，按会话维护隔离实例。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ FRAME = 6 * 1024 * 1024
 
 @dataclass(frozen=True)
 class Limits:
-    image: str = "miniclaude-sandbox:batch3"
+    image: str = "miniclaude-sandbox:batch4"
     runtime: str = "runc"
     cpus: float = 1.0
     memory_mb: int = 512
@@ -73,79 +74,176 @@ class Limits:
         ]
 
 
+@dataclass
+class Worker:
+    name: str
+    process: asyncio.subprocess.Process
+    busy: bool = False
+
+
 class Broker:
+    managed = True
+
     # 执行服务只从部署方获得容器镜像和资源策略
     def __init__(self, limits: Limits) -> None:
         self.limits = limits
 
-    # 清理只针对服务端生成的一次性容器名称
-    async def stop(self, name: str, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        cleanup = await asyncio.create_subprocess_exec(
-            "docker",
-            "rm",
-            "-f",
-            name,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+        self.workers: dict[str, Worker] = {}
+        self.lifecycle = asyncio.Lock()
+
+    # 启动附着式容器，等待 PID 1 校验挂载与身份后才报告可用
+    async def start(self, key: str, capacity: int) -> dict[str, Any]:
+        async with self.lifecycle:
+            if key in self.workers or len(self.workers) >= capacity:
+                return {"error": "unavailable"}
+            name = "mini-job-" + secrets.token_hex(16)
+            process = await asyncio.create_subprocess_exec(
+                *self.limits.argv(name),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=FRAME,
+            )
+            self.workers[key] = Worker(name, process)
+            assert process.stdout
+            async with asyncio.timeout(10):
+                if await process.stdout.readline() == b'{"started":true}\n':
+                    return {"started": True}
+            return {"error": "unavailable"}
+
+    # 调用固定的 Docker 管理命令，不接收访客参数
+    async def docker(self, *args: str) -> tuple[int, bytes]:
+        process = await asyncio.create_subprocess_exec(
+            "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
         )
         try:
-            await asyncio.wait_for(cleanup.wait(), 8)
-        except TimeoutError:
-            cleanup.kill()
-            await cleanup.wait()
+            async with asyncio.timeout(5):
+                data, _ = await process.communicate()
+            return process.returncode or 0, data
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
 
-    # 每次请求最多发起一次容器执行，启动或通信失败不在宿主执行、不重试
-    async def run(self, job: dict[str, Any]) -> dict[str, Any]:
-        if set(job) != {"command", "files", "timeout"} or not isinstance(job["files"], dict):
+    # 正常关闭输入让容器自行退出，必要时强制清理，确认销毁后再删除登记
+    async def stop(self, key: str) -> bool:
+        async with self.lifecycle:
+            worker = self.workers.get(key)
+            if not worker:
+                return True
+            proc = worker.process
+            if proc.stdin:
+                proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), 0.5)
+            except TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                await self.docker("rm", "-f", worker.name)
+                await asyncio.wait_for(proc.wait(), 3)
+            code, data = await self.docker("ps", "-aq", "--filter", "name=^/" + worker.name + "$")
+            if code or data.strip():
+                if code or (await self.docker("rm", "-f", worker.name))[0]:
+                    return False
+            del self.workers[key]
+            return True
+
+    # 只允许已有会话串行执行一条命令，超时与取消时销毁整个容器
+    async def execute(self, key: str, job: dict[str, Any]) -> dict[str, Any]:
+        if set(job) != {"command", "timeout", "files"} or not isinstance(job["files"], dict):
             raise ValueError
         if not isinstance(job["command"], str) or not 0 < len(job["command"]) <= 4096:
             raise ValueError
         if type(job["timeout"]) is not int or not 1 <= job["timeout"] <= 120:
             raise ValueError
+        worker = self.workers.get(key)
+        if not worker or worker.busy:
+            return {"error": "unavailable"}
         timeout = min(job["timeout"], self.limits.seconds)
-        body = json.dumps(
-            {**job, "timeout": timeout, "output_limit": self.limits.output_bytes}
-        ).encode()
+        body = (
+            json.dumps(
+                {**job, "timeout": timeout, "output_limit": self.limits.output_bytes}
+            ).encode()
+            + b"\n"
+        )
         if len(body) > FRAME:
             raise ValueError
-        name = "mini-job-" + secrets.token_hex(16)
-        process = await asyncio.create_subprocess_exec(
-            *self.limits.argv(name),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        worker.busy = True
+        process = worker.process
+        assert process.stdin and process.stdout
         try:
-            async with asyncio.timeout(timeout + 12):
-                data, _ = await process.communicate(body)
-                if process.returncode or not data or len(data) > FRAME:
-                    return {"error": "unavailable" if process.returncode == 125 else "unknown"}
+            async with asyncio.timeout(timeout + 5):
+                process.stdin.write(body)
+                await process.stdin.drain()
+                data = await process.stdout.readline()
+                if not data or len(data) > FRAME:
+                    return {"error": "unknown"}
                 result: dict[str, Any] = json.loads(data)
                 return result
         except BaseException:
-            await asyncio.shield(self.stop(name, process))
+            await asyncio.shield(self.stop(key))
             raise
+        finally:
+            worker.busy = False
 
-    # 对端断开即中断作业，禁止在连接中复用另一份请求
+    # 控制消息仅由 Core 生成，独立调用仍支持执行后立即回收
+    async def run(self, job: dict[str, Any]) -> dict[str, Any]:
+        if "op" not in job:
+            if set(job) != {"command", "timeout", "files"}:
+                raise ValueError
+            key = secrets.token_hex(16)
+            try:
+                if not (await self.start(key, 1)).get("started"):
+                    return {"error": "unavailable"}
+                return await self.execute(key, job)
+            finally:
+                await self.stop(key)
+        request = job.copy()
+        key = request.pop("instance", "")
+        op = request.pop("op")
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+            raise ValueError
+        if op == "start" and set(request) == {"capacity"} and type(request["capacity"]) is int:
+            return await self.start(key, request["capacity"])
+        if op == "stop" and not request:
+            return {"stopped": await self.stop(key)}
+        if op == "execute":
+            return await self.execute(key, request)
+        raise ValueError
+
+    # 一个内部连接绑定一个实例。Core 断开时回收，即使仍有作业在途
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        key = None
         tasks: list[asyncio.Task[Any]] = []
         try:
             async with asyncio.timeout(5):
-                job = json.loads(await reader.readline())
-            if not isinstance(job, dict):
-                return
-            task = asyncio.create_task(self.run(job))
-            eof = asyncio.create_task(reader.read(1))
-            tasks.extend([task, eof])
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if eof.done():
-                return
-            writer.write(json.dumps(task.result()).encode() + b"\n")
-            await writer.drain()
-        except (OSError, TimeoutError, ValueError, TypeError):
+                line = await reader.readline()
+            while line:
+                job = json.loads(line)
+                if not isinstance(job, dict):
+                    return
+                op = job.get("op")
+                if key is not None and (
+                    job.get("instance") != key or op not in {"execute", "stop"}
+                ):
+                    return
+                if key is None and op == "start":
+                    key = job["instance"]
+                elif key is None and op not in {None, "stop"}:
+                    return
+                task = asyncio.create_task(self.run(job))
+                incoming = asyncio.create_task(reader.readline())
+                tasks = [task, incoming]
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if incoming.done():
+                    return
+                result = task.result()
+                writer.write(json.dumps(result).encode() + b"\n")
+                await writer.drain()
+                if not key or result.get("stopped"):
+                    return
+                line = await incoming
+        except (OSError, TimeoutError, ValueError, TypeError, KeyError):
             return
         finally:
             for task in tasks:
@@ -153,6 +251,8 @@ class Broker:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             writer.close()
+            if key:
+                await self.stop(key)
 
 
 # 生产只监听指定的 Unix 套接字，可由 Core 所在组连接
