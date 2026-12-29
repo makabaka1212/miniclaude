@@ -10,7 +10,13 @@ type Usage = {
   cache_read_input_tokens: number;
   output_tokens: number;
 };
-type Run = { rid: string; question: string; answer: string; status: string; usage?: Usage };
+type Run = {
+  rid: string;
+  question: string;
+  answer: string;
+  status: string;
+  usage?: Usage;
+};
 type Pending = { aid: string; path: string; expires: number };
 type Trace = {
   run_id: string;
@@ -95,7 +101,7 @@ async function api(url: string, body?: object) {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Mini-Request": "local",
+            "X-Mini-Request": "web",
           },
           body: JSON.stringify(body),
         }
@@ -194,6 +200,7 @@ function Activity({
                 ["tool.call_finished", "tool.call_failed"].includes(f.type),
             );
           const failed = end?.type === "tool.call_failed";
+          const summary = end?.data.summary || e.data.path;
           return (
             <div
               key={e.seq}
@@ -202,8 +209,10 @@ function Activity({
               <b />
               <div>
                 {names[e.data.tool_name!] ?? e.data.tool_name}
-                <span>{e.data.tool_name}{(end?.data.summary || e.data.path)
-                  ? " · " + (end?.data.summary || e.data.path) : ""}</span>
+                <span>
+                  {e.data.tool_name}
+                  {summary && " · " + summary}
+                </span>
               </div>
               <small>
                 {failed
@@ -292,20 +301,20 @@ function App() {
   async function init(fresh = false, newChat = false) {
     try {
       setModel(await api("/model"));
+      await api(fresh ? "/guest?fresh=true" : "/guest", {});
       if (fresh) {
-        await api("/guest", {});
         drafts.current.clear();
         retries.current.clear();
+        selection.current = "";
+        setSid("");
+        setSessions([]);
+        setDraft("");
+        setPending(null);
+        setRuns([]);
+        setEvents([]);
+        localStorage.removeItem("mini.sid");
       }
-      let data;
-      try {
-        data = await api("/sessions");
-      } catch (e) {
-        if (!(e instanceof Error) || e.message !== errors.LOGIN_REQUIRED)
-          throw e;
-        await api("/guest", {});
-        data = await api("/sessions");
-      }
+      const data = await api("/sessions");
       let list: Session[] = data.sessions;
       if (!list.length || newChat) {
         const id = (await api("/sessions", {})).session_id;
@@ -509,7 +518,7 @@ function App() {
         <div className="visitor">
           <b>访</b>
           <div>
-            本地访客
+            匿名访客
             <small>
               {model?.mode === "live"
                 ? "在线模型 · 只读工具"
@@ -631,7 +640,11 @@ function App() {
                   </p>
                 )}
                 <UsageDetails
-                  usage={r.status === "running" && liveUsage?.rid === r.rid ? liveUsage.usage : r.usage}
+                  usage={
+                    r.status === "running" && liveUsage?.rid === r.rid
+                      ? liveUsage.usage
+                      : r.usage
+                  }
                   busy={r.status === "running"}
                 />
               </article>

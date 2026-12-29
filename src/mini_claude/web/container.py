@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import secrets
 import signal
 from pathlib import Path
@@ -46,6 +47,9 @@ if __name__ == "__main__":
         asyncio.run(serve_core())
     else:
         app = create_app(
-            DATA, remote_host="core", key_file=KEY_FILE, origin="http://127.0.0.1:8080"
+            DATA,
+            remote_host="core",
+            key_file=KEY_FILE,
+            origin=os.getenv("MINI_WEB_ORIGIN", "http://127.0.0.1:8080"),
         )
         uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, log_level="warning")

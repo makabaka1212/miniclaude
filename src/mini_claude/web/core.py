@@ -102,7 +102,7 @@ class DemoCore:
             self.store.db.execute("SELECT 1").fetchone()
             return {"mode": self.runtime.mode, "model": self.runtime.name}
         if cmd.op == "guest":
-            return {"token": self.store.guest()}
+            return {"token": self.store.guest(cmd.token)}
         owner = self.store.owner(cmd.token)
         if cmd.op == "sessions":
             return {"sessions": self.store.sessions(owner)}

@@ -1,24 +1,49 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from mini_claude.core.transport.socket_client import IpcError, SocketClient
 from mini_claude.core.transport.socket_server import SocketServer
 from mini_claude.web.core import Approval, DemoCore, Submit
 from mini_claude.web.model import open_model
+from mini_claude.web.store import GUEST_TTL
 
 HOST = "127.0.0.1"
 ORIGIN = "http://127.0.0.1:8000"
 COOKIE = "mini_local_guest"
+SECURE_COOKIE = "__Host-mini_guest"
+LOCAL_ORIGINS = (ORIGIN, "http://127.0.0.1:8080")
+
+
+# 只接受单个规范 HTTPS 来源和既有回环入口，禁止路径、通配符和内嵌凭证
+def validate_origin(origin: str) -> str:
+    url = urlsplit(origin)
+    if origin in LOCAL_ORIGINS:
+        return url.netloc
+    host = url.hostname or ""
+    port = url.port
+    authority = host if port in (None, 443) else f"{host}:{port}"
+    if (
+        origin != f"https://{authority}"
+        or port == 0
+        or len(host) > 253
+        or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        )
+    ):
+        raise ValueError("MINI_WEB_ORIGIN must be a canonical HTTPS origin")
+    return authority
 
 
 # 原生启动内置 Core，容器模式通过独立内部网络访问 Core
@@ -36,8 +61,10 @@ def create_app(
 ) -> FastAPI:
     if remote_host and not key_file:
         raise ValueError("remote Core requires an RPC key file")
-    if origin not in (ORIGIN, "http://127.0.0.1:8080"):
-        raise ValueError("only local origins are supported")
+    authority = validate_origin(origin)
+    secure = origin not in LOCAL_ORIGINS
+    cookie = SECURE_COOKIE if secure else COOKIE
+    websocket_origin = ("wss://" if secure else "ws://") + authority
     key = secrets.token_urlsafe(32)
 
     # 每次新建连接时读取当前密钥，支持独立重启 Core
@@ -64,21 +91,28 @@ def create_app(
             await server.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOST])
 
     @app.middleware("http")
-    # 仅接收同源页面的写操作；不开放 CORS，跨站表单无法附带此请求头
-    async def local_only(request: Request, call_next: Any) -> Response:
+    # 校验原始 Host 和完整来源，不信任客户端自行填写的转发头
+    async def same_origin(request: Request, call_next: Any) -> Response:
+        local_health = (
+            not secure
+            and request.method == "GET"
+            and request.scope["path"] == "/api/model"
+            and request.headers.getlist("host") == ["127.0.0.1:8000"]
+        )
+        if request.headers.getlist("host") != [authority] and not local_health:
+            return Response(status_code=400)
         if request.method == "POST" and (
-            request.headers.get("origin") != origin
-            or request.headers.get("x-mini-request") != "local"
+            request.headers.getlist("origin") != [origin]
+            or request.headers.get("x-mini-request") not in {"local", "web"}
         ):
             return Response(status_code=403)
         response: Response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
-            f"default-src 'self'; connect-src 'self' {origin.replace('http:', 'ws:')}; "
+            f"default-src 'self'; connect-src 'self' {websocket_origin}; "
             "object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
         )
         return response
@@ -105,7 +139,7 @@ def create_app(
                     {
                         "key": rpc_key(),
                         "op": op,
-                        "token": request.cookies.get(COOKIE, ""),
+                        "token": request.cookies.get(cookie, ""),
                         **data,
                     },
                 )
@@ -122,10 +156,18 @@ def create_app(
         return await rpc(request, "model")
 
     @app.post("/api/guest")
-    # 自动创建隔离的匿名浏览器会话
-    async def guest(request: Request, response: Response) -> dict[str, bool]:
-        data = await rpc(request, "guest")
-        response.set_cookie(COOKIE, data["token"], httponly=True, samesite="strict", max_age=86400)
+    # 默认续期，只有主动切换访客才丢弃当前身份
+    async def guest(request: Request, response: Response, fresh: bool = False) -> dict[str, bool]:
+        data = await rpc(request, "guest", token="" if fresh else request.cookies.get(cookie, ""))
+        response.set_cookie(
+            cookie,
+            data["token"],
+            secure=secure,
+            httponly=True,
+            samesite="strict",
+            max_age=GUEST_TTL,
+            path="/",
+        )
         return {"ok": True}
 
     @app.get("/api/sessions")
@@ -156,8 +198,13 @@ def create_app(
     @app.websocket("/ws/runs/{rid}")
     # 使用服务端当前待办校准回放，发送端只持有一个限长批次
     async def watch(ws: WebSocket, rid: str, after: int = 0) -> None:
-        token = ws.cookies.get(COOKIE)
-        if not token or ws.headers.get("origin") != origin or not 0 <= after <= 2147483647:
+        token = ws.cookies.get(cookie)
+        if (
+            not token
+            or ws.headers.getlist("host") != [authority]
+            or ws.headers.getlist("origin") != [origin]
+            or not 0 <= after <= 2147483647
+        ):
             await ws.close(code=1008)
             return
         await ws.accept()

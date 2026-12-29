@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -11,6 +12,7 @@ from typing import Any
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web import usage
 
+GUEST_TTL = 86400
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS guests(
@@ -59,12 +61,20 @@ class DemoStore:
         for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
             self.finish(row["rid"], "interrupted")
 
-    # 创建本机测试凭证，仅存摘要
-    def guest(self) -> str:
-        token = secrets.token_urlsafe(32)
+    # 有效凭证延续原访客，陌生或已过期的值绝不用于注册
+    def guest(self, token: str = "") -> str:
+        now = time.time()
         with self.db:
-            self.db.execute("INSERT INTO guests VALUES(?,?)", (digest(token), time.time() + 86400))
-        return token
+            if re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+                updated = self.db.execute(
+                    "UPDATE guests SET expires=? WHERE owner=? AND expires>?",
+                    (now + GUEST_TTL, digest(token), now),
+                )
+                if updated.rowcount:
+                    return token
+            fresh = secrets.token_urlsafe(32)
+            self.db.execute("INSERT INTO guests VALUES(?,?)", (digest(fresh), now + GUEST_TTL))
+            return fresh
 
     # 每次业务操作重新校验有效期
     def owner(self, token: str) -> str:

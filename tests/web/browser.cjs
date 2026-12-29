@@ -1,0 +1,166 @@
+// 可选的浏览器回归。仅连接本机临时 TLS 代理，不读取模型配置。
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const tls = require("node:tls");
+const { chromium } = require("playwright");
+
+const host = "127.0.0.1";
+const domain = "mini.example.test";
+const python = process.env.PYTHON || "python";
+const serverCode = `
+import asyncio, socket, sys, uvicorn
+from pathlib import Path
+from mini_claude.web.app import create_app
+
+# 在网关和内部 RPC 都开始监听后通知测试浏览器
+async def serve(app, web):
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+    task = asyncio.create_task(server.serve(sockets=[web]))
+    while not server.started:
+        if task.done():
+            await task
+            raise RuntimeError("gateway unavailable")
+        await asyncio.sleep(0.02)
+    print(web.getsockname()[1], flush=True)
+    await task
+
+with socket.socket() as rpc, socket.socket() as web:
+    rpc.bind(("127.0.0.1", 0))
+    web.bind(("127.0.0.1", 0))
+    port = rpc.getsockname()[1]
+    rpc.close()
+    app = create_app(Path(sys.argv[1]), origin=sys.argv[2], mode="mock", port=port, delay=0.01)
+    asyncio.run(serve(app, web))
+`;
+
+// 只在本次测试的临时目录创建证书和数据库。
+async function main() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mini-browser-"));
+  const key = path.join(root, "key.pem");
+  const cert = path.join(root, "cert.pem");
+  let browser, gateway, proxy;
+  const connections = new Set();
+  try {
+    const config = path.join(root, "openssl.cnf");
+    fs.writeFileSync(config, "[req]\ndistinguished_name=dn\n[dn]\n");
+    execFileSync("openssl", [
+      "req", "-config", config, "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+      "-subj", "/CN=" + domain, "-addext", "subjectAltName=DNS:" + domain,
+      "-keyout", key, "-out", cert,
+    ], { windowsHide: true, stdio: "pipe" });
+    let upstream;
+    proxy = tls.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (socket) => {
+      const target = net.connect(upstream, host);
+      connections.add(socket);
+      socket.once("close", () => { connections.delete(socket); target.destroy(); });
+      socket.on("error", () => target.destroy());
+      target.on("error", (error) => {
+        if (error.code !== "ECONNRESET") console.error(error.message);
+        socket.destroy();
+      });
+      socket.pipe(target).pipe(socket);
+    });
+    proxy.listen(0, host);
+    await once(proxy, "listening");
+    const origin = "https://" + domain + ":" + proxy.address().port;
+    gateway = spawn(python, ["-X", "utf8", "-c", serverCode, root, origin], {
+      windowsHide: true,
+      env: { ...process.env, MINI_WEB_MAX_CONCURRENT_RUNS: "1" },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const [port] = await Promise.race([
+      once(gateway.stdout, "data"),
+      once(gateway, "exit").then(() => { throw Error("gateway startup failed"); }),
+    ]);
+    upstream = Number(port.toString().trim());
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM_PATH || undefined,
+      args: ["--no-proxy-server", "--host-resolver-rules=MAP " + domain + " " + host],
+    });
+    const pages = await Promise.all([1, 2].map(async () => {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      page.setDefaultTimeout(12000);
+      page.on("pageerror", (error) => console.error(error.message));
+      await page.goto(origin);
+      await page.getByText("已连接", { exact: true }).waitFor();
+      assert.equal(await page.locator("article").count(), 0);
+      assert.equal(await page.evaluate(() => document.cookie), "");
+      return page;
+    }));
+    await verify(...pages, () => {
+      for (const socket of connections) socket.destroy();
+    });
+    console.log("HTTPS + WSS browser regression passed");
+  } finally {
+    await browser?.close();
+    for (const socket of connections) socket.destroy();
+    proxy?.close();
+    if (gateway && gateway.exitCode === null) {
+      gateway.kill();
+      await once(gateway, "exit");
+    }
+    if (path.dirname(root) === os.tmpdir() && path.basename(root).startsWith("mini-browser-")) {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+}
+
+// 两个独立访客争用同一名额，断线、切换会话和刷新均不得产生第二轮。
+async function verify(a, b, disconnect) {
+  const sockets = [];
+  a.on("websocket", (socket) => sockets.push(socket.url()));
+  const send = (page) => page.getByRole("button", { name: "发送", exact: true }).click();
+  const allow = a.getByRole("button", { name: "仅允许本次" });
+  await a.locator("textarea").fill("检查示例");
+  await send(a);
+  await allow.waitFor();
+  assert.match(sockets[0], /^wss:\/\/mini\.example\.test:/);
+  const sid = await a.evaluate(() => localStorage.getItem("mini.sid"));
+  assert.equal(await b.evaluate(async (id) => (await fetch("/api/sessions/" + id)).status, sid), 404);
+  await a.getByRole("button", { name: "新建会话" }).click();
+  await a.locator("nav button").nth(1).waitFor();
+  await a.locator("textarea:enabled").waitFor();
+  assert.equal(await allow.count(), 0);
+  assert.equal(await a.locator(".step").count(), 0);
+  await a.getByRole("button", { name: "检查示例" }).click();
+  await allow.waitFor();
+  assert.equal(await a.evaluate(() => localStorage.getItem("mini.sid")), sid);
+  await b.locator("textarea").fill("保留我的草稿");
+  await send(b);
+  await b.getByText(/服务器繁忙/).waitFor();
+  await b.getByRole("button", { name: "新建会话" }).click();
+  await b.locator("nav button").nth(1).waitFor();
+  await b.locator("nav button").nth(1).click();
+  await b.locator("textarea:enabled").waitFor();
+  assert.equal(await b.locator("textarea").inputValue(), "保留我的草稿");
+  const connected = sockets.length;
+  disconnect();
+  await a.getByText("正在重连").waitFor();
+  await a.getByText("已连接", { exact: true }).waitFor();
+  assert.ok(sockets.length > connected && /after=[1-9]/.test(sockets.at(-1)));
+  await a.reload();
+  await allow.click();
+  await a.getByText("已保存", { exact: true }).waitFor();
+  assert.equal(await a.locator("article").count(), 1);
+  assert.match(await a.locator(".steps").innerText(), /pyproject.toml · 3 行/);
+  assert.equal(await b.locator("article").count(), 0);
+  await send(b);
+  await b.getByRole("button", { name: "拒绝", exact: true }).click();
+  await b.getByText("已保存", { exact: true }).waitFor();
+  assert.match(await b.locator(".answer").innerText(), /版本待确认/);
+  await a.context().clearCookies();
+  await a.reload();
+  await a.getByText("已连接", { exact: true }).waitFor();
+  assert.equal(await a.locator("article").count(), 0);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -1,0 +1,22 @@
+# 与仓库根目录的 compose.yaml 叠加。TLS 代理只转发到回环地址上的前端。
+services:
+  core:
+    environment:
+      MINI_WEB_MAX_CONCURRENT_RUNS: "${MINI_WEB_MAX_CONCURRENT_RUNS:-1}"
+      MINI_WEB_HOLIDAYS: "${MINI_WEB_HOLIDAYS:-}"
+  gateway:
+    environment:
+      MINI_WEB_ORIGIN: "${MINI_WEB_ORIGIN:?Set MINI_WEB_ORIGIN to the HTTPS origin}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request, urllib.parse;
+          host=urllib.parse.urlsplit(os.environ['MINI_WEB_ORIGIN']).netloc;
+          req=urllib.request.Request('http://127.0.0.1:8000/api/model',headers={'Host':host});
+          urllib.request.urlopen(req,timeout=3).close()
+  frontend:
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]

@@ -99,7 +99,7 @@ def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPa
         ]
         assert c.get(other_url).json()["pending"] is None
         assert c.get(url).json()["pending"]["aid"] == aid
-        c.post("/api/guest")
+        c.post("/api/guest?fresh=true")
         assert c.get("/api/sessions").json()["sessions"] == []
         assert c.get(url).status_code == 404
         assert c.get(other_url).json() == c.get("/api/sessions/unknown").json()
