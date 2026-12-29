@@ -1,3 +1,27 @@
+export type Review = {
+  path: string;
+  scope: string;
+  create?: boolean;
+  diff?: string;
+  bytes?: number;
+};
+
+export function ReviewBody({ item }: { item: Review }) {
+  if (item.diff == null) return null;
+  return (
+    <section className="review-body">
+      <small>{item.create ? "新建文件" : "修改文件"} · {item.path} · {item.bytes} 字节</small>
+      <pre className="diff" tabIndex={0} aria-label="完整文件差异">
+        {item.diff ? item.diff.split("\n").map((line,i) => (
+          <span key={i} className={i<2 ? "meta" : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : ""}>
+            {line.replaceAll("\r","␍")}{"\n"}
+          </span>
+        )) : item.create ? "新建空文件" : "内容无变化"}
+      </pre>
+    </section>
+  );
+}
+
 export type Trace = {
   run_id: string;
   seq: number;
@@ -14,6 +38,7 @@ export type Trace = {
     tool_use_id?: string;
     elapsed_ms?: number;
     decision?: string;
+    review?: Review;
     task?: { id: number; subject: string; status: string };
     error_class?: string;
   };
@@ -23,6 +48,7 @@ type Call = {
   start: Trace;
   end?: Trace;
   decision?: string;
+  review?: Review;
   text: string;
 };
 const labels: Record<string, string> = {
@@ -33,6 +59,7 @@ const labels: Record<string, string> = {
   list_dir: "列出目录",
   read_file: "读取文件",
   check_project: "检查项目配置",
+  write_file: "写入文件",
 };
 const rules: Record<string, string> = {
   allow_once: "仅允许本次",
@@ -42,6 +69,7 @@ const rules: Record<string, string> = {
   session_allow: "沿用会话允许",
   session_deny: "沿用会话拒绝",
   timeout: "审批超时",
+  invalid_target: "目标不可安全写入",
 };
 const failures: Record<string, string> = {
   permission_denied: "已拒绝",
@@ -51,6 +79,8 @@ const failures: Record<string, string> = {
   invalid_config: "项目配置无法核验",
   schema_error: "工具参数无效",
   rate_limited: "工具调用受限",
+  write_failed: "写入失败，请检查文件权限和可用空间",
+  stale_file: "文件已变化，需要重新审批",
 };
 
 // 一轮内按调用编号配对。保留工具前的文本，末段由持久化回答校准。
@@ -71,6 +101,7 @@ export function timeline(events: Trace[]) {
     const call = calls.get(id);
     if (!call) continue;
     if (data.decision) call.decision = data.decision;
+    if (data.review) call.review = data.review;
     if (type === "tool.call_finished" || type === "tool.call_failed")
       call.end = event;
   }
@@ -84,6 +115,7 @@ function info(call: Call, busy: boolean) {
   const status = failed
     ? decision === "timeout"
       ? "审批超时"
+      : decision === "invalid_target" ? "目标不可安全写入"
       : failures[end.data.error_class || ""] || "执行失败"
     : end
       ? "完成"
@@ -133,6 +165,7 @@ export function ToolCards({
             </small>
             <pre>{start.data.arguments ?? "旧记录未保存参数"}</pre>
             {decision && <p>{rules[decision] || "已处理"}</p>}
+            {call.review && <ReviewBody item={call.review} />}
             {end && !failed && (
               <>
                 <small>工具输出{end.data.truncated && "（已截断）"}</small>

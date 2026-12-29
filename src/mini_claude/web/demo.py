@@ -20,6 +20,7 @@ from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskList
 from mini_claude.core.tools.registry import ToolRegistry
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
+from mini_claude.web.write import WriteFile
 
 
 class ReadParams(BaseModel):
@@ -102,11 +103,12 @@ class CheckProject(WorkspaceTool):
 
 
 # 空白项目只注册自动工具，示例另有独立的配置检查审批演示
-def demo_tools(manager: TaskManager, *, workspace: Workspace) -> ToolRegistry:
+def demo_tools(manager: TaskManager, *, workspace: Workspace, writer: WriteFile) -> ToolRegistry:
     registry = ToolRegistry()
     for tool in (
         DemoRead(workspace),
         DemoList(workspace),
+        writer,
         TaskCreateTool(manager),
         TaskGetTool(manager),
         TaskListTool(manager),
@@ -120,11 +122,15 @@ def demo_tools(manager: TaskManager, *, workspace: Workspace) -> ToolRegistry:
 
 class DemoPermissions(PermissionManager):
     # 禁止加载个人授权文件，待审批集合仅在单轮内有效
-    def __init__(self, session_id: str, timeout: float, store: DemoStore) -> None:
+    def __init__(
+        self, session_id: str, timeout: float, store: DemoStore, writer: WriteFile | None = None
+    ) -> None:
         if not session_id.strip():
             raise ValueError("missing web session id")
         self.session_id = session_id
         self.store = store
+        self.writer = writer
+        self.review: dict[str, Any] = {}
         super().__init__({"check_project": ToolPolicy(PermissionDecision.ASK)}, timeout_s=timeout)
 
     # 从现有的等待请求取得工具及会话，在唤醒执行循环前保存有效的会话级选择
@@ -137,6 +143,10 @@ class DemoPermissions(PermissionManager):
             or request.tool_name != tool
         ):
             raise HandlerError(409, "APPROVAL_EXPIRED")
+        if tool == "write_file" and decision in ("allow_once", "always_allow"):
+            if not self.writer or not self.writer.current():
+                self.respond(tool_id, "stale")
+                raise HandlerError(409, "APPROVAL_STALE")
         if decision in ("always_allow", "always_deny"):
             self.store.remember(self.session_id, tool, decision)
         self.respond(tool_id, decision)
@@ -165,8 +175,36 @@ class DemoPermissions(PermissionManager):
             "read_file",
         }:
             return True, "auto_allow"
+        if tool_name == "write_file" and self.writer:
+            while True:
+                try:
+                    self.writer.prepare(params)
+                except (ValueError, OSError):
+                    return False, "invalid_target"
+                self.review = self.writer.review
+                allowed, choice = await self.request(
+                    tool_use_id, tool_name, params, session_id, event_emitter
+                )
+                if choice != "stale":
+                    self.writer.approved = allowed
+                    return allowed, choice
         if tool_name != "check_project" or params != {"path": "pyproject.toml"}:
             return False, "auto_deny"
+        self.review = {
+            "path": params["path"],
+            "scope": "只在当前项目中静态解析 Python 版本要求，不修改文件或运行代码。",
+        }
+        return await self.request(tool_use_id, tool_name, params, session_id, event_emitter)
+
+    # 写入和检查分别采用对应工具的会话授权
+    async def request(
+        self,
+        tool_use_id: str,
+        tool_name: str,
+        params: dict[str, Any],
+        session_id: str,
+        event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> tuple[bool, str]:
         rule = self.store.rule(session_id, tool_name)
         if rule:
             return (

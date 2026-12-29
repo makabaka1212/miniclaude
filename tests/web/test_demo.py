@@ -19,6 +19,7 @@ from mini_claude.web.app import COOKIE, ORIGIN, create_app
 from mini_claude.web.demo import DemoModel, DemoPermissions, DemoRead, demo_tools
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import Workspace
+from mini_claude.web.write import WriteFile
 
 HEADERS = {"Origin": ORIGIN, "X-Mini-Request": "local"}
 WS = ORIGIN.replace("http://", "ws://")
@@ -192,7 +193,7 @@ def test_timeout_and_restart(tmp_path: Path, free_port: int) -> None:
 # 设计：绕过模型直接调用并核对工具清单，保证路径校验独立于提示词
 async def test_tool_boundary(tmp_path: Path) -> None:
     workspace = Workspace(tmp_path, "a" * 32, "ember")
-    tools = demo_tools(TaskManager(tmp_path), workspace=workspace)
+    tools = demo_tools(TaskManager(tmp_path), workspace=workspace, writer=WriteFile(workspace))
     assert {s["name"] for s in tools.tool_schemas()} == {
         "task_create",
         "task_list",
@@ -201,6 +202,7 @@ async def test_tool_boundary(tmp_path: Path) -> None:
         "read_file",
         "list_dir",
         "check_project",
+        "write_file",
     }
     for path in (".env", "../README.md", "/tmp/README.md", "C:/README.md"):
         with pytest.raises(ValidationError):

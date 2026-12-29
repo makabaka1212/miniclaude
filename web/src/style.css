@@ -389,6 +389,23 @@ em {
   border: 1px solid #eedbcd;
   border-radius: 14px;
 }
+.review-body {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.diff {
+  max-height: min(36dvh, 360px);
+  padding: 10px 0;
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  tab-size: 4;
+}
+.diff span { display: block; padding: 0 12px; }
+.diff .meta { color: var(--gray); }
+.diff .addition { color: #165a34; background: #e6f5ea; }
+.diff .deletion { color: #982f2c; background: #ffece7; }
 .approval svg {
   color: var(--accent);
 }

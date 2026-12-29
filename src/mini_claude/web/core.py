@@ -24,6 +24,7 @@ from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
 from mini_claude.web.usage import UsageLedger
 from mini_claude.web.workspace import TEMPLATES
+from mini_claude.web.write import WriteFile
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ class Pending:
     tool: str
     tool_id: str
     params: dict[str, Any]
+    review: dict[str, Any]
     expires: float
     permissions: DemoPermissions
 
@@ -92,9 +94,8 @@ class Pending:
             "aid": self.aid,
             "tool": self.tool,
             "tool_use_id": public_id(self.tool_id),
-            "path": self.params["path"],
+            **self.review,
             "expires": self.expires,
-            "scope": "只在当前项目中静态解析 Python 版本要求，不修改文件或运行代码。",
         }
 
 
@@ -193,7 +194,12 @@ class DemoCore:
             item = self.current_approval(cmd.rid)
             if status != "running" or not item or item.aid != cmd.aid:
                 raise HandlerError(409, "APPROVAL_EXPIRED")
-            item.permissions.decide(item.tool_id, item.tool, cmd.approval.decision)
+            try:
+                item.permissions.decide(item.tool_id, item.tool, cmd.approval.decision)
+            except HandlerError as exc:
+                if "APPROVAL_STALE" in str(exc):
+                    del self.pending[cmd.rid]
+                raise
             del self.pending[cmd.rid]
             return {"ok": True}
         raise HandlerError(400, "INVALID_COMMAND")
@@ -213,6 +219,7 @@ class DemoCore:
                 raw["tool_name"],
                 raw["tool_use_id"],
                 raw["params"],
+                permissions.review,
                 self.clock() + self.timeout,
                 permissions,
             )
@@ -224,6 +231,8 @@ class DemoCore:
                 self.pending.pop(rid)
             data["decision"] = raw["decision"]
             data["tool_use_id"] = public_id(raw["tool_use_id"])
+            if raw["decision"] != "invalid_target":
+                data["review"] = permissions.review
         elif kind.startswith("tool.call_"):
             data = tool_data(raw)
         elif kind == "llm.usage":
@@ -245,8 +254,6 @@ class DemoCore:
 
     # 执行与 WebSocket 解耦，异常或取消后清除审批并保留上次已提交历史
     async def execute(self, owner: str, sid: str, rid: str, question: str) -> None:
-        permissions = DemoPermissions(sid, self.timeout, self.store)
-
         stream = AnswerStream()
 
         # 在工具开始前送出上一段可见文本，隐藏推理和模型内部对象不进入公开事件
@@ -268,6 +275,8 @@ class DemoCore:
 
         try:
             project = self.store.check_session(owner, sid)
+            writer = WriteFile(project)
+            permissions = DemoPermissions(sid, self.timeout, self.store, writer)
             config = MiniConfig()
             config.agent.max_steps = 12
             runner = AgentRunner(
@@ -276,7 +285,7 @@ class DemoCore:
                 provider=self.provider,
                 extra_handlers=[capture],
                 permission_manager=permissions,
-                isolated_tools=partial(demo_tools, workspace=project),
+                isolated_tools=partial(demo_tools, workspace=project, writer=writer),
                 isolated_session_id=sid,
                 runs_dir=self.store.root / "sessions" / sid / "runs",
             )

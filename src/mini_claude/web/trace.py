@@ -11,6 +11,7 @@ from mini_claude.web.workspace import TRUNCATED, parts
 MAX_PREVIEW = 4096
 _FIELDS = {
     "read_file": ("path",),
+    "write_file": ("path",),
     "list_dir": ("path",),
     "check_project": ("path",),
     "task_create": ("subject", "description", "blocked_by"),
@@ -111,6 +112,8 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
                 "invalid_path",
                 "not_found",
                 "invalid_config",
+                "write_failed",
+                "stale_file",
                 "schema_error",
                 "rate_limited",
             }
@@ -135,6 +138,8 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
             states = {"pending": "待处理", "in_progress": "进行中", "completed": "已完成"}
             data["summary"] = f"任务 #{task['id']} · {states.get(task['status'], '已更新')}"
             text = json.dumps(data["task"], ensure_ascii=False, indent=2)
+        elif name == "write_file":
+            data["summary"] = "已写入"
         elif name == "read_file":
             data["summary"] = f"{len(text.splitlines())} 行"
         elif name == "list_dir":

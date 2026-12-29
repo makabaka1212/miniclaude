@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
+  ReviewBody,
+  type Review,
   ToolCards,
   subscribe,
   timeline,
@@ -26,12 +28,10 @@ type Run = {
   status: string;
   usage?: Usage;
 };
-type Pending = {
+type Pending = Review & {
   aid: string;
   tool: string;
   tool_use_id: string;
-  path: string;
-  scope: string;
   expires: number;
 };
 type Batch = {
@@ -98,6 +98,7 @@ const errors: Record<string, string> = {
   GLOBAL_BUSY: "服务器繁忙，输入已保留。请稍后手动重试。",
   REQUEST_CONFLICT: "这条消息已提交过，修改内容后请重新发送。",
   APPROVAL_EXPIRED: "审批已处理或过期。",
+  APPROVAL_STALE: "审批期间文件发生了变化。请重新核对最新差异。",
 };
 async function api(url: string, body?: object) {
   const response = await fetch(
@@ -287,11 +288,12 @@ function ApprovalCard({
     >
       <strong>
         <Icon i="lock" />
-        允许检查 {item.path} 吗？
+        {item.tool === "write_file" ? (item.create ? "允许创建" : "允许修改") : "允许检查"} {item.path} 吗？
       </strong>
       <p>
         {item.tool} · {item.scope}
       </p>
+      <ReviewBody item={item}/>
       <div>
         {decisions.map(([value, label, key], index) => (
           <button
@@ -589,7 +591,7 @@ function App() {
       setPending((current) => (current?.aid === pending.aid ? null : current));
     } catch (e) {
       if (selection.current === sid) {
-        if (e instanceof Error && e.message === errors.APPROVAL_EXPIRED)
+        if (e instanceof Error && [errors.APPROVAL_EXPIRED, errors.APPROVAL_STALE].includes(e.message))
           setPending((current) =>
             current?.aid === pending.aid ? null : current,
           );
@@ -647,8 +649,8 @@ function App() {
             匿名访客
             <small>
               {model?.mode === "live"
-                ? "在线模型 · 只读工具"
-                : "离线模拟 · 只读工具"}
+                ? "在线模型 · 工具审批"
+                : "离线模拟 · 工具审批"}
             </small>
           </div>
           <button
@@ -673,7 +675,7 @@ function App() {
           </button>
           <Icon i="folder" />
           {sid ? template?.name || "空白工作区" : "新建会话"}{" "}
-          <span className="flag">只读分析</span>
+          <span className="flag">独立工作区</span>
           <span className="connection">
             <i />
             {link}
@@ -911,7 +913,7 @@ function App() {
             busy={selected.status === "running"}
           />
         )}
-        {sid && <Files key={sid} sid={sid} />}
+        {sid && <Files key={sid + events.filter(e => e.type === "tool.call_finished" && e.data.tool_name === "write_file").length} sid={sid} />}
       </aside>
     </div>
   );
