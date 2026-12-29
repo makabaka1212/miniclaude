@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.web.cart import check_cart
 from mini_claude.web.workspace import Workspace, inspect_path, parts
 
 FRAME = 6 * 1024 * 1024
@@ -205,4 +206,6 @@ class Bash(BaseTool):
             result["notice"] = "无法同步文件，请核对工作区。"
         if failure == "command_timeout":
             result["notice"] = "已超时中断，本次修改未回写。"
+        if self.workspace.template == "cart":
+            result["cart_check"] = check_cart(parsed.command, files, result)
         return ToolResult(json.dumps(result, ensure_ascii=False), bool(failure), failure)

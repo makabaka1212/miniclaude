@@ -12,7 +12,7 @@ import {
 } from "./timeline";
 import "./style.css";
 
-type Template = { id: string; name: string; prompt: string };
+type Template = { id: string; name: string; prompt: string; summary: string };
 type Session = { template: string; sid: string; title: string; status: string };
 type Usage = {
   calls: number;
@@ -42,7 +42,6 @@ type Batch = {
   usage: Usage;
 };
 type Request = { client_msg_id: string; content: string };
-const followText = "把刚才的启动步骤压缩为三行";
 const paths = {
   plus: "M12 5v14M5 12h14",
   chat: "M4 5h16v12H9l-5 4z",
@@ -359,6 +358,10 @@ function App() {
   const last = runs.at(-1);
   const current = sessions.find((s) => s.sid === sid);
   const template = templates.find((t) => t.id === current?.template);
+  const followText =
+    template?.id === "cart"
+      ? "刚才的修复依据是什么？请对比两次测试结果。"
+      : "把刚才的启动步骤压缩为三行";
   const busy = last?.status === "running";
   const selected = runs.find((run) => run.rid === focused) ?? last;
   const previous = selected && selected.rid !== last?.rid ? selected.rid : "";
@@ -717,9 +720,10 @@ function App() {
                 <p>
                   {sid
                     ? template
-                      ? "检查空笔记库启动失败的原因。可在右侧浏览源码，也可以编辑下方问题后发送。"
+                      ? template.summary +
+                        "。可在右侧浏览源码，也可以编辑下方问题后发送。"
                       : "这里还没有文件。可以先和 Agent 讨论需求和项目结构。"
-                    : "选择独立工作区，发送问题后才会调用模型。当前支持读取文件、分析代码和提出修复建议。"}
+                    : "每个会话都有独立工作区。发送问题后才会调用模型，文件写入与命令执行需经你批准。"}
                 </p>
                 {!sid &&
                   templates.map((t) => (
@@ -731,8 +735,12 @@ function App() {
                     >
                       <Icon i="terminal" />
                       <div>
-                        修复示例项目
-                        <small>{t.name} · 排查空笔记库启动失败</small>
+                        {t.id === "cart"
+                          ? "修复 Python 购物车"
+                          : "修复示例项目"}
+                        <small>
+                          {t.id === "cart" ? "pytest" : t.name} · {t.summary}
+                        </small>
                       </div>
                       <Icon i="arrow" />
                     </button>

@@ -13,7 +13,7 @@ const host = "127.0.0.1";
 const domain = "mini.example.test";
 const python = process.env.PYTHON || "python";
 const serverCode = `
-import asyncio, socket, sys, uvicorn
+import asyncio, os, socket, sys, uvicorn
 from pathlib import Path
 from mini_claude.web.app import create_app
 
@@ -34,7 +34,11 @@ with socket.socket() as rpc, socket.socket() as web:
     web.bind(("127.0.0.1", 0))
     port = rpc.getsockname()[1]
     rpc.close()
-    app = create_app(Path(sys.argv[1]), origin=sys.argv[2], mode="mock", port=port, delay=0.035)
+    executor = None
+    if os.getenv("MINI_TEST_SANDBOX")=="1":
+        from deploy.sandbox_service import Broker, Limits
+        executor = Broker(Limits())
+    app = create_app(Path(sys.argv[1]), origin=sys.argv[2], mode="mock", port=port, delay=0.035, executor=executor)
     asyncio.run(serve(app, web))
 `;
 
@@ -135,6 +139,7 @@ async function main() {
     await verify(...pages, () => {
       for (const socket of connections) socket.destroy();
     });
+    if (process.env.MINI_TEST_SANDBOX === "1") await verifyCart(pages[0]);
     console.log("HTTPS + WSS browser regression passed");
   } finally {
     await browser?.close();
@@ -151,6 +156,62 @@ async function main() {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
   }
+}
+
+// 从窄屏演示进入真实作业，刷新写入审批后核对原断言、复测结果与历史追问。
+async function verifyCart(page) {
+  await page.getByRole("button", { name: /修复 Python 购物车/ }).click();
+  const draft = page.locator("textarea:enabled");
+  await draft.waitFor();
+  assert.match(await draft.inputValue(), /python -m pytest -q/);
+  assert.equal(await page.locator("article").count(), 0);
+  const send = () =>
+    page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("group", { name: "工具审批" });
+  const allow = card.getByRole("button", { name: "仅允许本次" });
+  await send();
+  const command = card.getByLabel("完整 Bash 命令");
+  assert.equal(await command.textContent(), "python -m pytest -q");
+  assert.match(await card.innerText(), /删除/);
+  assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await allow.click();
+  await card.locator(".diff").waitFor();
+  assert.match(
+    await page.locator(".tool-card.fail").innerText(),
+    /assert -1000 == 1700/,
+  );
+  assert.match(
+    await page.locator(".tool-card.fail summary").innerText(),
+    /退出码 1/,
+  );
+  const diff = await card.locator(".diff").textContent();
+  assert.ok(diff.includes("// 10\n") && diff.includes("// 100\n"));
+  await page.reload();
+  assert.equal(await card.locator(".diff").textContent(), diff);
+  await allow.click();
+  assert.equal(await command.textContent(), "python -m pytest -q");
+  await allow.click();
+  await page.getByText("已保存", { exact: true }).waitFor();
+  await page
+    .getByText(/退出码 0 · 原测试 3 项通过/)
+    .first()
+    .waitFor();
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.getByRole("button", { name: "cart.py", exact: true }).click();
+  assert.ok((await page.getByRole("dialog").innerText()).includes("// 100"));
+  await page.getByRole("button", { name: "关闭文件" }).click();
+  await page.locator(".follow").click();
+  await send();
+  await page.getByText("已保存", { exact: true }).nth(1).waitFor();
+  assert.match(
+    await page.locator("article").last().innerText(),
+    /1700.*复测退出码 0/s,
+  );
+  assert.equal(
+    await page.locator("article").last().locator(".tool-card").count(),
+    0,
+  );
+  console.log("Cart approval, real pytest and history passed");
 }
 
 // 两个独立访客争用同一名额，断线、切换会话和刷新均不得产生第二轮。

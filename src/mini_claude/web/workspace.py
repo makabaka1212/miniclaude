@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
+from mini_claude.web.cart import CART, COMMAND
 
 MAX_BYTES = 32 * 1024
 MAX_ENTRIES = 256
@@ -20,8 +21,16 @@ TEMPLATES = [
     {
         "id": "ember",
         "name": "Ember Notes",
+        "summary": "排查空笔记库启动失败",
         "prompt": "请创建任务，检查 Ember Notes 空笔记库启动失败的原因。阅读源码和测试，"
         "核对项目配置，给出修复建议、Python 版本和验证命令。",
+    },
+    {
+        "id": "cart",
+        "name": "Python 购物车",
+        "summary": "复现折扣错误，审阅修复并运行原测试",
+        "prompt": f"请先运行 {COMMAND} 复现购物车折扣错误，结合失败断言和源码定位原因。"
+        "只修改 cart.py，保留原测试，再用相同命令复测并对比结果。",
     },
 ]
 # 信任的模板只包含普通 UTF-8 文本，每个新会话单独落盘
@@ -75,7 +84,8 @@ class Workspace:
     @contextmanager
     # 只有数据库提交成功才保留新目录，创建失败不清理既有的同名目录
     def provision(self) -> Iterator[None]:
-        if self.template not in {"blank", "ember"}:
+        templates = {"blank": {}, "ember": EMBER, "cart": CART}
+        if self.template not in templates:
             raise HandlerError(422, "INVALID_TEMPLATE")
         created = False
         try:
@@ -83,11 +93,10 @@ class Workspace:
             inspect_path(self.root.parent)
             self.root.mkdir(mode=0o700)
             created = True
-            if self.template == "ember":
-                for name, content in EMBER.items():
-                    target = self.root.joinpath(*parts(name))
-                    target.parent.mkdir(exist_ok=True, parents=True)
-                    target.write_text(content, encoding="utf-8", newline="\n")
+            for name, content in templates[self.template].items():
+                target = self.root.joinpath(*parts(name))
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_text(content, encoding="utf-8", newline="\n")
             yield
         except BaseException as exc:
             if created:

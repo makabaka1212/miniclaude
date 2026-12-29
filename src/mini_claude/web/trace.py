@@ -5,10 +5,12 @@ import json
 import re
 from typing import Any
 
+from mini_claude.web.cart import GUIDE
 from mini_claude.web.model import SYSTEM
 from mini_claude.web.workspace import TRUNCATED, parts
 
 MAX_PREVIEW = 4096
+INSTRUCTIONS = (SYSTEM + "\n" + GUIDE).splitlines()
 _FIELDS = {
     "read_file": ("path",),
     "write_file": ("path",),
@@ -25,7 +27,7 @@ _SECRET = re.compile(
     r"(?:api[_-]?key|access[_-]?token|rpc[_-]?key|password|authorization|secret)"
     r"""['"]?\s*[:=]\s*(?:bearer\s+)?['"]?[^\s,'"]+|bearer\s+\S+)"""
 )
-_HOST_PATH = re.compile(r"""(?<![\w./])(?:[A-Za-z]:[\\/]|\\\\|/)[^\s'"<>]*""")
+_HOST_PATH = re.compile(r"""(?<![\w./])(?:[A-Za-z]:[\\/]|\\\\|/(?!/?\s))[^\s'"<>]*""")
 _HIDDEN = re.compile(r"(?is)<(think|thinking|system)>.*?(?:</\1>|$)")
 
 
@@ -35,14 +37,14 @@ def sensitive_review(review: dict[str, Any]) -> bool:
     return bool(
         _SECRET.search(text)
         or _HIDDEN.search(text)
-        or any(line in text for line in SYSTEM.splitlines() if line)
+        or any(line in text for line in INSTRUCTIONS if line)
     )
 
 
 # 仅对网页展示文本脱敏，不改变 Agent 的结构化上下文
 def visible(text: str) -> str:
     text = _HIDDEN.sub("", text)
-    for line in SYSTEM.splitlines():
+    for line in INSTRUCTIONS:
         text = text.replace(line, "[内部提示已隐藏]")
     return _HOST_PATH.sub("[路径已隐藏]", _SECRET.sub("[凭证已隐藏]", text))
 
@@ -64,9 +66,7 @@ class AnswerStream:
         self.buffer += token
         if flush:
             cut = len(self.buffer)
-        elif "<" in self.buffer or any(
-            line.startswith(self.buffer) for line in SYSTEM.splitlines()
-        ):
+        elif "<" in self.buffer or any(line.startswith(self.buffer) for line in INSTRUCTIONS):
             return ""
         else:
             cut = max(self.buffer.rfind(char) for char in "\n。！？；") + 1
@@ -127,6 +127,13 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
         )
         if "notice" in receipt:
             data["notice"] = receipt["notice"]
+        if receipt.get("cart_check"):
+            label = {
+                "passed": "原测试 3 项通过",
+                "failed": "折扣测试失败",
+                "unverified": "原测试未验证",
+            }
+            data["summary"] += " · " + label[receipt["cart_check"]]
         if raw["type"] == "tool.call_failed":
             data["error_class"] = raw["error_class"]
         return data

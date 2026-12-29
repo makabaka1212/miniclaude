@@ -18,6 +18,7 @@ from mini_claude.core.task.manager import TaskManager
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 from mini_claude.core.tools.registry import ToolRegistry
+from mini_claude.web.cart import GUIDE, cart_step
 from mini_claude.web.sandbox import Bash, BashParams, Executor
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
@@ -260,6 +261,11 @@ class DemoModel:
             m for m in reversed(messages) if m["role"] == "user" and isinstance(m["content"], str)
         )
         followup = messages[0] is not question and "三行" in str(question["content"])
+        if system and GUIDE in system:
+            answer = cart_step(messages, str(question["content"]), run_id)
+            if answer.tool_calls:
+                return answer
+            return await self.stream(bus, run_id, answer.text)
 
         # 产生跨运行不重复的工具调用编号
         def call(name: str, **params: object) -> ToolCallBlock:
@@ -337,6 +343,10 @@ class DemoModel:
                     "建议先判断列表是否为空，空时返回「暂无笔记」。"
                     "当前仅做只读分析，未修改文件或执行测试。"
                 )
+        return await self.stream(bus, run_id, text)
+
+    # 模拟模型的各个示例使用同一条公开文本流
+    async def stream(self, bus: EventBus, run_id: str, text: str) -> LlmResponse:
         for i in range(0, len(text), 4):
             await asyncio.sleep(self.delay)
             await bus.publish(

@@ -18,6 +18,7 @@ from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.runner import AgentRunner
+from mini_claude.web.cart import GUIDE
 from mini_claude.web.demo import DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
 from mini_claude.web.sandbox import Executor, SandboxClient
@@ -45,7 +46,7 @@ class Submit(BaseModel):
 
 class CreateSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    template: Literal["blank", "ember"] = "ember"
+    template: Literal["blank", "ember", "cart"] = "ember"
 
 
 class Approval(BaseModel):
@@ -299,7 +300,8 @@ class DemoCore:
                 question,
                 run_id=rid,
                 prior_messages=self.store.context(sid),
-                system_prompt_override=SYSTEM,
+                system_prompt_override=SYSTEM
+                + ("\n" + GUIDE if project.template == "cart" else ""),
             )
             if result.status == "success" and result.result.strip():
                 messages = [{"role": "user", "content": question}, *result.messages]
