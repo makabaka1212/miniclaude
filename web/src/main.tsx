@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
-type Session = { sid: string; title: string; status: string };
+type Template = { id: string; name: string; prompt: string };
+type Session = { template: string; sid: string; title: string; status: string };
 type Usage = {
   calls: number;
   pending: number;
@@ -36,8 +37,6 @@ type Trace = {
 };
 type Batch = { events: Trace[]; done: boolean; pending: Pending | null; usage: Usage };
 type Request = { client_msg_id: string; content: string };
-const promptText =
-  "请创建一个“分析启动方式”任务，分别读取 README.md 和 pyproject.toml，完成后更新任务状态。用四行说明 Python 最低版本、启动命令、测试命令和一条测试建议。";
 const followText = "把刚才的启动步骤压缩为三行";
 const paths = {
   plus: "M12 5v14M5 12h14",
@@ -88,6 +87,8 @@ function Mark() {
 
 const errors: Record<string, string> = {
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
+  WORKSPACE_UNAVAILABLE: "创建工作区失败，请稍后重试。",
+  INVALID_TEMPLATE: "示例已不可用，请刷新后重试。",
   SESSION_BUSY: "已有一轮任务在运行。",
   GLOBAL_BUSY: "服务器繁忙，输入已保留。请稍后手动重试。",
   REQUEST_CONFLICT: "这条消息已提交过，修改内容后请重新发送。",
@@ -132,6 +133,66 @@ function UsageDetails({ usage, busy }: { usage?: Usage; busy: boolean }) {
   );
 }
 
+type View = {
+  path: string;
+  kind: "text" | "binary" | "directory";
+  entries: { name: string; directory: boolean }[];
+  content?: string;
+  size?: number;
+  truncated?: boolean;
+};
+
+function Files({ sid }: { sid: string }) {
+  const [directory, setDirectory] = useState<View>();
+  const [file, setFile] = useState<View>();
+  const [failed, setFailed] = useState(false);
+  const ref = useRef<HTMLDialogElement>(null);
+  const request = useRef(0);
+  async function read(path: string) {
+    const id = ++request.current;
+    setFailed(false);
+    try {
+      const view: View = await api("/sessions/" + sid + "/files?path=" + encodeURIComponent(path));
+      if (request.current !== id) return;
+      if (view.kind === "directory") setDirectory(view);
+      else setFile(view);
+    } catch {
+      if (request.current === id) setFailed(true);
+    }
+  }
+  useEffect(() => { void read("."); }, [sid]);
+  useEffect(() => { if (file) ref.current?.showModal(); }, [file]);
+  const path = directory?.path || ".";
+  return (
+    <div className="files">
+      <h3><Icon i="folder" />当前文件
+        <button onClick={() => void read(path)}>刷新</button>
+      </h3>
+      {path !== "." && (
+        <button className="parent" onClick={() => void read(path.split("/").slice(0,-1).join("/") || ".")}>
+          ↑ {path}
+        </button>
+      )}
+      {failed && <p role="alert">无法读取此路径，请刷新目录。</p>}
+      {directory?.entries.length === 0 && <p className="hint">工作区为空</p>}
+      {directory?.entries.map(({ name, directory }) => (
+        <button key={name} className="source" onClick={() => void read(path === "." ? name : path + "/" + name)}>
+          <Icon i={directory ? "folder" : "file"} />{name}
+        </button>
+      ))}
+      {directory?.truncated && <p className="hint">目录过长，列表已截断。</p>}
+      <dialog ref={ref} onClose={() => setFile(undefined)} aria-label="只读文件">
+        <div className="file-head">
+          <strong>{file?.path}</strong>
+          <button onClick={() => ref.current?.close()} aria-label="关闭文件"><Icon i="close" /></button>
+        </div>
+        <small>当前版本 · 只读 · {file?.size} 字节{file?.truncated && " · 已截断，仅显示开头 32 KiB"}</small>
+        {file?.kind === "text" ? <pre>{file.content}</pre> : <p>二进制文件，无法预览。</p>}
+      </dialog>
+    </div>
+  );
+}
+
 function Activity({
   events,
   busy,
@@ -153,9 +214,10 @@ function Activity({
     task_create: "创建任务",
     task_get: "查看任务",
     task_list: "查看任务清单",
-    list_dir: "列出示例目录",
+    list_dir: "列出目录",
     task_update: "更新任务状态",
     read_file: "读取文件",
+    check_project: "检查项目配置",
   };
   return (
     <>
@@ -200,7 +262,7 @@ function Activity({
                 ["tool.call_finished", "tool.call_failed"].includes(f.type),
             );
           const failed = end?.type === "tool.call_failed";
-          const summary = end?.data.summary || e.data.path;
+          const summary = [e.data.path, end?.data.summary].filter(Boolean).join(" · ");
           return (
             <div
               key={e.seq}
@@ -230,17 +292,7 @@ function Activity({
         })}
       </div>
       <div className="rule" />
-      <h3>
-        <Icon i="folder" />
-        示例文件
-      </h3>
-      {["README.md", "pyproject.toml"].map((f, i) => (
-        <div key={f} className="source">
-          <Icon i="file" />
-          {f}
-          {i === 1 && <Icon i="lock" />}
-        </div>
-      ))}
+
     </>
   );
 }
@@ -249,13 +301,14 @@ function App() {
   const [model, setModel] = useState<{ mode: string; model: string } | null>(
     null,
   );
+  const [templates, setTemplates] = useState<Template[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sid, setSid] = useState("");
   const [runs, setRuns] = useState<Run[]>([]);
   const [liveUsage, setLiveUsage] = useState<{ rid: string; usage: Usage }>();
   const [events, setEvents] = useState<Trace[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
-  const [draft, setDraft] = useState(promptText);
+  const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -268,6 +321,8 @@ function App() {
   const drafts = useRef(new Map<string, string>());
   const retries = useRef(new Map<string, Request>());
   const last = runs.at(-1);
+  const current = sessions.find((s) => s.sid === sid);
+  const template = templates.find((t) => t.id === current?.template);
   const busy = last?.status === "running";
   const text = events
     .slice(events.map((e) => e.type).lastIndexOf("step.started") + 1)
@@ -281,7 +336,32 @@ function App() {
     drafts.current.set(sid, value);
     setDraft(value);
   }
-  async function select(id: string) {
+  function choose() {
+    selection.current = "";
+    setSid("");
+    setDraft("");
+    setRuns([]);
+    setEvents([]);
+    setPending(null);
+    setDrawer("");
+    setError("");
+  }
+  async function create(id: string) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const { session_id } = await api("/sessions", { template: id });
+      const entry = { sid: session_id, title: "", status: "", template: id };
+      setSessions((old) => [entry, ...old]);
+      await select(entry, templates);
+    } catch (e) {
+      notice(e);
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function select(session: Session, choices = templates) {
+    const id = session.sid;
     selection.current = id;
     setDrawer("");
     setError("");
@@ -294,11 +374,12 @@ function App() {
     if (selection.current !== id) return;
     localStorage.setItem("mini.sid", id);
     setRuns(h.runs);
-    setDraft(drafts.current.get(id) ?? (h.runs.length ? "" : promptText));
+    const prompt = choices.find((t) => t.id === session.template)?.prompt ?? "";
+    setDraft(drafts.current.get(id) ?? (h.runs.length ? "" : prompt));
     setSid(id);
     setLink("已连接");
   }
-  async function init(fresh = false, newChat = false) {
+  async function init(fresh = false) {
     try {
       setModel(await api("/model"));
       await api(fresh ? "/guest?fresh=true" : "/guest", {});
@@ -314,17 +395,16 @@ function App() {
         setEvents([]);
         localStorage.removeItem("mini.sid");
       }
-      const data = await api("/sessions");
-      let list: Session[] = data.sessions;
-      if (!list.length || newChat) {
-        const id = (await api("/sessions", {})).session_id;
-        list = [{ sid: id, title: "", status: "" }, ...list];
-      }
+      const [data, options] = await Promise.all([api("/sessions"), api("/templates")]);
+      const list: Session[] = data.sessions;
       setSessions(list);
-      const active = list.find(
-        (s) => s.sid === localStorage.getItem("mini.sid"),
-      );
-      await select(!newChat && active ? active.sid : list[0].sid);
+      setTemplates(options.templates);
+      const active = list.find((s) => s.sid === localStorage.getItem("mini.sid"));
+      if (list.length) await select(active ?? list[0], options.templates);
+      else {
+        choose();
+        setLink("已连接");
+      }
     } catch (e) {
       setLink("连接失败");
       notice(e);
@@ -495,7 +575,7 @@ function App() {
         <button
           className="new"
           disabled={saving}
-          onClick={() => void init(false, true)}
+          onClick={choose}
         >
           <Icon i="plus" />
           新建会话
@@ -507,10 +587,10 @@ function App() {
               key={s.sid}
               disabled={saving}
               className={s.sid === sid ? "chosen" : ""}
-              onClick={() => select(s.sid).catch(notice)}
+              onClick={() => select(s).catch(notice)}
             >
               <Icon i="chat" />
-              <span>{s.title || "新会话"}</span>
+              <span>{s.title || templates.find((t) => t.id === s.template)?.name || "空白工作区"}</span>
               {s.status === "running" && <i />}
             </button>
           ))}
@@ -546,7 +626,7 @@ function App() {
             <Icon i="panels" />
           </button>
           <Icon i="folder" />
-          Ember Notes <span className="flag">只读示例</span>
+          {sid ? (template?.name || "空白工作区") : "新建会话"} <span className="flag">只读分析</span>
           <span className="connection">
             <i />
             {link}
@@ -561,25 +641,26 @@ function App() {
             {!runs.length && (
               <div className="intro">
                 <Mark />
-                <h1>用 MiniClaude 读懂项目</h1>
-                <p>
-                  从 Ember Notes 的启动方式开始。在执行详情中查看任务，读取
-                  pyproject.toml 前由你确认。
+                <h1>{sid ? (template?.name ?? "空白工作区") : "从一个项目开始"}</h1>
+                <p>{sid
+                  ? (template ? "检查空笔记库启动失败的原因。可在右侧浏览源码，也可以编辑下方问题后发送。" : "这里还没有文件。可以先和 Agent 讨论需求和项目结构。")
+                  : "选择独立工作区，发送问题后才会调用模型。当前支持读取文件、分析代码和提出修复建议。"}
                 </p>
-                <button
-                  className="example"
-                  onClick={() => {
-                    edit(promptText);
-                    input.current?.focus();
-                  }}
-                >
-                  <Icon i="terminal" />
-                  <div>
-                    分析启动方式
-                    <small>读取两个文件，给出启动命令和测试建议</small>
-                  </div>
-                  <Icon i="arrow" />
-                </button>
+                {!sid && templates.map((t) => (
+                  <button key={t.id} className="example" disabled={saving} onClick={() => void create(t.id)}>
+                    <Icon i="terminal" />
+                    <div>修复示例项目<small>{t.name} · 排查空笔记库启动失败</small></div>
+                    <Icon i="arrow" />
+                  </button>
+                ))}
+                {!sid && (
+                  <button className="example" disabled={saving || !model} onClick={() => void create("blank")}>
+                    <Icon i="plus" />
+                    <div>从空白开始<small>新建空目录，讨论你的项目想法</small></div>
+                    <Icon i="arrow" />
+                  </button>
+                )}
+                <small className="privacy">匿名访客 · 凭证有效期 24 小时 · 请勿提交敏感信息</small>
               </div>
             )}
             {runs.map((r) => (
@@ -602,7 +683,7 @@ function App() {
                       <div className="approval">
                         <strong>
                           <Icon i="lock" />
-                          允许读取 {pending.path} 吗？
+                          允许检查 {pending.path} 吗？
                         </strong>
                         <p>仅限当前示例项目。{remaining} 秒后自动拒绝。</p>
                         <div>
@@ -625,7 +706,7 @@ function App() {
                       <p className="answer">
                         {text ||
                           (denied
-                            ? "已拒绝读取，正在整理可用信息…"
+                            ? "已拒绝检查，正在整理可用信息…"
                             : "正在分析示例项目…")}
                         <em />
                       </p>
@@ -671,7 +752,7 @@ function App() {
               {followText} <Icon i="arrow" />
             </button>
           )}
-          <div className="composer">
+          {sid && <div className="composer">
             <textarea
               aria-label="输入问题"
               ref={input}
@@ -703,7 +784,7 @@ function App() {
               </span>
               <small>
                 {model?.mode === "live"
-                  ? "问题与示例内容将发送至模型服务"
+                  ? "问题和工具结果将发送至模型服务"
                   : "固定演示流程 · 不调用外部 API"}
               </small>
               <button
@@ -715,7 +796,8 @@ function App() {
                 <Icon i="up" />
               </button>
             </div>
-          </div>
+          </div>}
+          {!sid && <small>{model?.model} · 选择工作区后可编辑问题</small>}
         </footer>
       </main>
       <aside className="activity">
@@ -725,6 +807,7 @@ function App() {
           busy={busy}
           finished={last?.status === "committed"}
         />
+        {sid && <Files key={sid} sid={sid} />}
       </aside>
     </div>
   );

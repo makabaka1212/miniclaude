@@ -91,6 +91,11 @@ async function main() {
       await page.getByText("已连接", { exact: true }).waitFor();
       assert.equal(await page.locator("article").count(), 0);
       assert.equal(await page.evaluate(() => document.cookie), "");
+      assert.equal(await page.locator("nav button").count(), 0);
+      await page.getByRole("button", { name: /修复示例项目/ }).click();
+      await page.locator("textarea:enabled").waitFor();
+      assert.match(await page.locator("textarea").inputValue(), /Ember Notes/);
+      assert.equal(await page.locator("article").count(), 0);
       return page;
     }));
     await verify(...pages, () => {
@@ -117,6 +122,10 @@ async function verify(a, b, disconnect) {
   a.on("websocket", (socket) => sockets.push(socket.url()));
   const send = (page) => page.getByRole("button", { name: "发送", exact: true }).click();
   const allow = a.getByRole("button", { name: "仅允许本次" });
+  await a.getByRole("button", { name: "ember", exact: true }).click();
+  await a.getByRole("button", { name: "notes.py", exact: true }).click();
+  assert.match(await a.getByRole("dialog").innerText(), /return notes\[0\]/);
+  await a.getByRole("button", { name: "关闭文件" }).click();
   await a.locator("textarea").fill("检查示例");
   await send(a);
   await allow.waitFor();
@@ -124,6 +133,8 @@ async function verify(a, b, disconnect) {
   const sid = await a.evaluate(() => localStorage.getItem("mini.sid"));
   assert.equal(await b.evaluate(async (id) => (await fetch("/api/sessions/" + id)).status, sid), 404);
   await a.getByRole("button", { name: "新建会话" }).click();
+  await a.getByRole("button", { name: /从空白开始/ }).click();
+  await a.getByText("工作区为空", { exact: true }).waitFor();
   await a.locator("nav button").nth(1).waitFor();
   await a.locator("textarea:enabled").waitFor();
   assert.equal(await allow.count(), 0);
@@ -135,6 +146,7 @@ async function verify(a, b, disconnect) {
   await send(b);
   await b.getByText(/服务器繁忙/).waitFor();
   await b.getByRole("button", { name: "新建会话" }).click();
+  await b.getByRole("button", { name: /从空白开始/ }).click();
   await b.locator("nav button").nth(1).waitFor();
   await b.locator("nav button").nth(1).click();
   await b.locator("textarea:enabled").waitFor();
@@ -153,7 +165,7 @@ async function verify(a, b, disconnect) {
   await send(b);
   await b.getByRole("button", { name: "拒绝", exact: true }).click();
   await b.getByText("已保存", { exact: true }).waitFor();
-  assert.match(await b.locator(".answer").innerText(), /版本待确认/);
+  assert.match(await b.locator(".answer").innerText(), /未完成配置检查/);
   await a.context().clearCookies();
   await a.reload();
   await a.getByText("已连接", { exact: true }).waitFor();

@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,10 +18,11 @@ from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.runner import AgentRunner
-from mini_claude.web.demo import FILES, DemoPermissions, demo_tools
+from mini_claude.web.demo import DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
 from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.usage import UsageLedger
+from mini_claude.web.workspace import TEMPLATES, parts
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,11 @@ class Submit(BaseModel):
         return self
 
 
+class CreateSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    template: Literal["blank", "ember"] = "ember"
+
+
 class Approval(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["allow_once", "deny_once"]
@@ -46,7 +53,20 @@ class Approval(BaseModel):
 class DemoCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str
-    op: Literal["model", "guest", "sessions", "create", "history", "submit", "watch", "approve"]
+    op: Literal[
+        "model",
+        "guest",
+        "sessions",
+        "templates",
+        "files",
+        "create",
+        "history",
+        "submit",
+        "watch",
+        "approve",
+    ]
+    template: str = "ember"
+    path: str = "."
     token: str = ""
     sid: str = ""
     rid: str = ""
@@ -104,10 +124,14 @@ class DemoCore:
         if cmd.op == "guest":
             return {"token": self.store.guest(cmd.token)}
         owner = self.store.owner(cmd.token)
+        if cmd.op == "templates":
+            return {"templates": TEMPLATES}
+        if cmd.op == "files":
+            return self.store.check_session(owner, cmd.sid).view(cmd.path)
         if cmd.op == "sessions":
             return {"sessions": self.store.sessions(owner)}
         if cmd.op == "create":
-            return {"session_id": self.store.create(owner)}
+            return {"session_id": self.store.create(owner, cmd.template)}
         if cmd.op == "history":
             runs = self.store.history(owner, cmd.sid)
             pending = self.pending.get(runs[-1]["rid"]) if runs else None
@@ -118,7 +142,7 @@ class DemoCore:
             )
             if fresh:
                 self.tasks[rid] = asyncio.create_task(
-                    self.execute(cmd.sid, rid, cmd.message.content)
+                    self.execute(owner, cmd.sid, rid, cmd.message.content)
                 )
             return {"run_id": rid}
         status = self.store.check_run(owner, cmd.rid)
@@ -169,9 +193,18 @@ class DemoCore:
                 for k in ("tool_name", "tool_use_id", "elapsed_ms", "error_class")
                 if k in raw
             }
-            if kind == "tool.call_started" and raw["tool_name"] == "read_file":
-                if raw["params"].get("path") in ("README.md", "pyproject.toml"):
-                    data["path"] = raw["params"]["path"]
+            if kind == "tool.call_started" and raw["tool_name"] in {
+                "read_file",
+                "list_dir",
+                "check_project",
+            }:
+                path = raw["params"].get("path", ".")
+                if isinstance(path, str):
+                    try:
+                        parts(path)
+                        data["path"] = path
+                    except ValueError:
+                        pass
             if kind == "tool.call_finished":
                 name = raw["tool_name"]
                 if name in ("task_create", "task_update", "task_get"):
@@ -179,11 +212,11 @@ class DemoCore:
                     data["task"] = {k: task[k] for k in ("id", "subject", "status")}
                     data["summary"] = f"任务 #{task['id']} · {task['status']}"
                 elif name == "read_file":
-                    for path, content in FILES.items():
-                        if raw["output"] == content:
-                            data["summary"] = f"{path} · {len(content.splitlines())} 行"
+                    data["summary"] = f"{len(raw['output'].splitlines())} 行"
                 elif name == "list_dir":
-                    data["summary"] = f"{len(FILES)} 个示例文件"
+                    data["summary"] = f"{len(raw['output'].splitlines())} 项"
+                elif name == "check_project":
+                    data["summary"] = "配置检查完成"
                 elif name == "task_list":
                     data["summary"] = "已读取任务清单"
         elif kind == "llm.token":
@@ -206,7 +239,7 @@ class DemoCore:
             self.store.append(rid, kind, data)
 
     # 执行与 WebSocket 解耦，异常或取消后清除审批并保留上次已提交历史
-    async def execute(self, sid: str, rid: str, question: str) -> None:
+    async def execute(self, owner: str, sid: str, rid: str, question: str) -> None:
         permissions = DemoPermissions(sid, self.timeout)
 
         # 绑定本轮的审批管理器和网页事件投影
@@ -214,6 +247,7 @@ class DemoCore:
             self.record(rid, permissions, event)
 
         try:
+            project = self.store.check_session(owner, sid)
             config = MiniConfig()
             config.agent.max_steps = 12
             runner = AgentRunner(
@@ -222,7 +256,7 @@ class DemoCore:
                 provider=self.provider,
                 extra_handlers=[capture],
                 permission_manager=permissions,
-                isolated_tools=demo_tools,
+                isolated_tools=partial(demo_tools, workspace=project),
                 isolated_session_id=sid,
                 runs_dir=self.store.root / "sessions" / sid / "runs",
             )

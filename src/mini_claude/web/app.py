@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mini_claude.core.transport.socket_client import IpcError, SocketClient
 from mini_claude.core.transport.socket_server import SocketServer
-from mini_claude.web.core import Approval, DemoCore, Submit
+from mini_claude.web.core import Approval, CreateSession, DemoCore, Submit
 from mini_claude.web.model import open_model
 from mini_claude.web.store import GUEST_TTL
 
@@ -144,7 +144,7 @@ def create_app(
                     },
                 )
         except IpcError as exc:
-            if exc.code in {400, 401, 403, 404, 409, 429}:
+            if exc.code in {400, 401, 403, 404, 409, 422, 429, 503}:
                 raise HTTPException(exc.code, str(exc).split("] ", 1)[-1]) from None
         except OSError:
             pass
@@ -175,10 +175,20 @@ def create_app(
     async def sessions(request: Request) -> dict[str, Any]:
         return await rpc(request, "sessions")
 
+    @app.get("/api/templates")
+    # 列出服务端可选模板，不创建会话
+    async def templates(request: Request) -> dict[str, Any]:
+        return await rpc(request, "templates")
+
     @app.post("/api/sessions")
-    # 新建空会话
-    async def create(request: Request) -> dict[str, Any]:
-        return await rpc(request, "create")
+    # 旧客户端不带请求体时仍获得原示例
+    async def create(request: Request, project: CreateSession = CreateSession()) -> dict[str, Any]:
+        return await rpc(request, "create", template=project.template)
+
+    @app.get("/api/sessions/{sid}/files")
+    # 直接只读浏览会话工作区，不占用运行名额
+    async def files(request: Request, sid: str, path: str = ".") -> dict[str, Any]:
+        return await rpc(request, "files", sid=sid, path=path)
 
     @app.get("/api/sessions/{sid}")
     # 恢复会话与待审批状态

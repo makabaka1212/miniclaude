@@ -11,6 +11,7 @@ from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web import usage
+from mini_claude.web.workspace import Workspace
 
 GUEST_TTL = 86400
 SCHEMA = """
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS guests(
 );
 CREATE TABLE IF NOT EXISTS sessions(
     sid TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES guests,
+    template TEXT NOT NULL DEFAULT 'ember',
     title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_owner ON sessions(owner, updated DESC);
@@ -58,6 +60,16 @@ class DemoStore:
         self.db = sqlite3.connect(root / "demo.sqlite3")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA + usage.SCHEMA)
+        if "template" not in {
+            column[1] for column in self.db.execute("PRAGMA table_info(sessions)")
+        }:
+            with self.db:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN template TEXT")
+        # 兼容旧版固定示例，迁移中断时只处理尚未初始化的会话
+        for row in self.db.execute("SELECT sid FROM sessions WHERE template IS NULL").fetchall():
+            project = Workspace(root, row["sid"], "ember")
+            with project.provision(), self.db:
+                self.db.execute("UPDATE sessions SET template='ember' WHERE sid=?", (row["sid"],))
         for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
             self.finish(row["rid"], "interrupted")
 
@@ -86,11 +98,13 @@ class DemoStore:
         return owner
 
     # 会话编号只在当前访客范围内查找
-    def check_session(self, owner: str, sid: str) -> None:
-        if not self.db.execute(
-            "SELECT 1 FROM sessions WHERE sid=? AND owner=?", (sid, owner)
-        ).fetchone():
+    def check_session(self, owner: str, sid: str) -> Workspace:
+        row = self.db.execute(
+            "SELECT template FROM sessions WHERE sid=? AND owner=?", (sid, owner)
+        ).fetchone()
+        if row is None:
             raise HandlerError(404, "NOT_FOUND")
+        return Workspace(self.root, sid, row["template"])
 
     # 查询运行的归属与当前状态，未知编号与越权返回一致
     def check_run(self, owner: str, rid: str) -> str:
@@ -103,11 +117,12 @@ class DemoStore:
         return str(row["status"])
 
     # 创建独立会话
-    def create(self, owner: str) -> str:
+    def create(self, owner: str, template: str = "ember") -> str:
         sid = new_id()
-        with self.db:
+        with Workspace(self.root, sid, template).provision(), self.db:
             self.db.execute(
-                "INSERT INTO sessions(sid,owner,updated) VALUES(?,?,?)", (sid, owner, time.time())
+                "INSERT INTO sessions(sid,owner,template,updated) VALUES(?,?,?,?)",
+                (sid, owner, template, time.time()),
             )
         return sid
 
@@ -116,7 +131,7 @@ class DemoStore:
         return [
             dict(row)
             for row in self.db.execute(
-                """SELECT sid,title,updated,
+                """SELECT sid,title,updated,template,
                (SELECT status FROM runs WHERE sid=s.sid ORDER BY rowid DESC LIMIT 1) AS status
                FROM sessions s WHERE owner=? ORDER BY updated DESC""",
                 (owner,),

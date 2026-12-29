@@ -18,6 +18,7 @@ from mini_claude.core.task.manager import TaskManager
 from mini_claude.web.app import COOKIE, ORIGIN, create_app
 from mini_claude.web.demo import DemoModel, DemoPermissions, DemoRead, demo_tools
 from mini_claude.web.store import DemoStore
+from mini_claude.web.workspace import Workspace
 
 HEADERS = {"Origin": ORIGIN, "X-Mini-Request": "local"}
 WS = ORIGIN.replace("http://", "ws://")
@@ -94,8 +95,9 @@ def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPa
             for e in other_events
             if e["type"] == "tool.call_finished" and e["data"]["tool_name"] == "read_file"
         ] == [
-            "README.md · 2 行",
-            "pyproject.toml · 3 行",
+            "2 行",
+            "3 行",
+            "2 行",
         ]
         assert c.get(other_url).json()["pending"] is None
         assert c.get(url).json()["pending"]["aid"] == aid
@@ -113,7 +115,7 @@ def test_two_guests(tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPa
         _, ba = waiting(c, br)
         assert c.post(f"/api/runs/{br}/approvals/{ba}", json={"decision": "deny_once"}).is_success
         collect(c, br)
-        assert "版本待确认" in c.get(b_url).json()["runs"][0]["answer"]
+        assert "未完成配置检查" in c.get(b_url).json()["runs"][0]["answer"]
         c.cookies.clear()
         c.cookies.set(COOKIE, guest_a)
         assert c.post(approval, json={"decision": "always_allow"}).status_code == 422
@@ -186,7 +188,8 @@ def test_timeout_and_restart(tmp_path: Path, free_port: int) -> None:
 # 功能：受限工具不允许读取固定清单外的文件
 # 设计：绕过模型直接调用并核对工具清单，保证路径校验独立于提示词
 async def test_tool_boundary(tmp_path: Path) -> None:
-    tools = demo_tools(TaskManager(tmp_path))
+    workspace = Workspace(tmp_path, "a" * 32, "ember")
+    tools = demo_tools(TaskManager(tmp_path), workspace=workspace)
     assert {s["name"] for s in tools.tool_schemas()} == {
         "task_create",
         "task_list",
@@ -194,10 +197,11 @@ async def test_tool_boundary(tmp_path: Path) -> None:
         "task_update",
         "read_file",
         "list_dir",
+        "check_project",
     }
     for path in (".env", "../README.md", "/tmp/README.md", "C:/README.md"):
         with pytest.raises(ValidationError):
-            await DemoRead().invoke({"path": path})
+            await DemoRead(workspace).invoke({"path": path})
 
 
 # 功能：终态事件写入失败时，回答与状态必须随同回滚
@@ -263,7 +267,7 @@ def test_contended_slot(tmp_path: Path, free_port: int, monkeypatch: pytest.Monk
         ).is_success
         events = collect(c, rid)
         assert sum(e["type"] == "step.started" for e in events) == 5
-        assert sum(e["type"] == "tool.call_started" for e in events) == 6
+        assert sum(e["type"] == "tool.call_started" for e in events) == 8
         assert len(c.get(first).json()["runs"]) == 1
         assert c.get(other).json()["runs"] == []
         second = c.post(other + "/messages", json=MSG).json()["run_id"]

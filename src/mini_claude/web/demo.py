@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import tomllib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.core.bus.events import LlmTokenEvent
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock
@@ -16,59 +18,102 @@ from mini_claude.core.task.manager import TaskManager
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 from mini_claude.core.tools.registry import ToolRegistry
-
-# 只读样例直接打包，不把模型提供的路径交给操作系统
-FILES = {
-    "README.md": "# Ember Notes\n运行 python -m ember，使用 python -m pytest 验证测试。",
-    "pyproject.toml": '[project]\nname = "ember-notes"\nrequires-python = ">=3.12"\n',
-}
+from mini_claude.web.workspace import TRUNCATED, Workspace, parts
 
 
 class ReadParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    path: Literal["README.md", "pyproject.toml"]
+    path: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    # 拒绝工作区以外的路径
+    def check_path(cls, path: str) -> str:
+        parts(path)
+        return path
 
 
-class DemoRead(BaseTool):
+class DirectoryParams(ReadParams):
+    path: str = "."
+
+
+class CheckParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: Literal["pyproject.toml"]
+
+
+class WorkspaceTool(BaseTool):
+    # 工具只持有本会话的工作区对象
+    def __init__(self, workspace: Workspace) -> None:
+        self.workspace = workspace
+
+    # 文件内容和列表均使用页面相同的只读视图，错误中不带系统路径
+    async def invoke(self, params: dict[str, object]) -> ToolResult:
+        assert self.params_model
+        path = self.params_model.model_validate(params).model_dump()["path"]
+        try:
+            view = self.workspace.view(path)
+        except HandlerError:
+            return ToolResult("项目内路径不存在或不可访问", True, "not_found")
+        if self.name == "list_dir":
+            if view["kind"] != "directory":
+                return ToolResult("请选择目录", True, "invalid_path")
+            content = "\n".join(
+                item["name"] + ("/" if item["directory"] else "") for item in view["entries"]
+            )
+        elif view["kind"] == "binary":
+            return ToolResult(f"二进制文件 · {view['size']} 字节")
+        elif view["kind"] != "text":
+            return ToolResult("请选择文件", True, "invalid_path")
+        elif self.name == "check_project":
+            try:
+                project = tomllib.loads(view["content"])["project"]
+                version = project["requires-python"]
+                if view["truncated"] or not isinstance(version, str):
+                    raise ValueError
+                return ToolResult(f"Python 版本要求 {version}")
+            except (ValueError, KeyError, TypeError):
+                return ToolResult("无法确认项目的 Python 版本要求", True, "invalid_config")
+        else:
+            content = view["content"]
+        return ToolResult(content + (TRUNCATED if view["truncated"] else ""))
+
+
+class DemoRead(WorkspaceTool):
     name = "read_file"
-    description = "Read one file from the Ember Notes example."
+    description = "Read a text file using a path relative to this project's root."
     params_model = ReadParams
     input_schema = ReadParams.model_json_schema()
 
-    # 只返回固定清单内的文本，不解析主机路径
-    async def invoke(self, params: dict[str, object]) -> ToolResult:
-        return ToolResult(content=FILES[ReadParams.model_validate(params).path])
 
-
-class RootParams(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    path: Literal["."] = "."
-
-
-class DemoList(BaseTool):
+class DemoList(WorkspaceTool):
     name = "list_dir"
-    description = "List the root of the Ember Notes example."
-    params_model = RootParams
-    input_schema = RootParams.model_json_schema()
-
-    # 列举虚拟示例根目录
-    async def invoke(self, params: dict[str, object]) -> ToolResult:
-        RootParams.model_validate(params)
-        return ToolResult(content="\n".join(FILES))
+    description = "List a project directory. Start with the project root (.)."
+    params_model = DirectoryParams
+    input_schema = DirectoryParams.model_json_schema()
 
 
-# 每轮只给工具注册表注入受限文件视图与独立任务管理器
-def demo_tools(manager: TaskManager) -> ToolRegistry:
+class CheckProject(WorkspaceTool):
+    name = "check_project"
+    description = "Ask for approval to statically check the sample project's Python requirement."
+    params_model = CheckParams
+    input_schema = CheckParams.model_json_schema()
+
+
+# 空白项目只注册自动工具，示例另有独立的配置检查审批演示
+def demo_tools(manager: TaskManager, *, workspace: Workspace) -> ToolRegistry:
     registry = ToolRegistry()
     for tool in (
-        DemoRead(),
-        DemoList(),
+        DemoRead(workspace),
+        DemoList(workspace),
         TaskCreateTool(manager),
         TaskGetTool(manager),
         TaskListTool(manager),
         TaskUpdateTool(manager),
     ):
         registry.register(tool)
+    if workspace.template == "ember":
+        registry.register(CheckProject(workspace))
     return registry
 
 
@@ -78,9 +123,9 @@ class DemoPermissions(PermissionManager):
         if not session_id.strip():
             raise ValueError("missing web session id")
         self.session_id = session_id
-        super().__init__({"read_file": ToolPolicy(PermissionDecision.ASK)}, timeout_s=timeout)
+        super().__init__({"check_project": ToolPolicy(PermissionDecision.ASK)}, timeout_s=timeout)
 
-    # 任务与 README 自动通过，依赖文件必须交给本轮独立的审批管理器
+    # 自动允许浏览与任务操作，配置检查单独询问
     async def check_and_wait(
         self,
         tool_use_id: str,
@@ -91,11 +136,16 @@ class DemoPermissions(PermissionManager):
     ) -> tuple[bool, str]:
         if session_id != self.session_id or not tool_use_id:
             return False, "auto_deny"
-        if tool_name in {"task_get", "task_list", "task_create", "task_update", "list_dir"}:
+        if tool_name in {
+            "task_get",
+            "task_list",
+            "task_create",
+            "task_update",
+            "list_dir",
+            "read_file",
+        }:
             return True, "auto_allow"
-        if tool_name == "read_file" and params == {"path": "README.md"}:
-            return True, "auto_allow"
-        if tool_name != "read_file" or params != {"path": "pyproject.toml"}:
+        if tool_name != "check_project" or params != {"path": "pyproject.toml"}:
             return False, "auto_deny"
         return await super().check_and_wait(
             tool_use_id, tool_name, params, session_id, event_emitter
@@ -128,10 +178,14 @@ class DemoModel:
         def call(name: str, **params: object) -> ToolCallBlock:
             return ToolCallBlock(id=f"{run_id}-{step}-{name}", name=name, input=params)
 
-        if not followup:
+        example = any(tool["name"] == "check_project" for tool in tool_schemas)
+        if not example and step == 1:
+            return LlmResponse(stop_reason="tool_use", tool_calls=[call("list_dir")])
+
+        if example and not followup:
             if step == 1:
                 calls = [
-                    call("task_create", subject="核对启动命令与 Python 版本"),
+                    call("task_create", subject="排查空笔记库启动失败"),
                     call("list_dir"),
                 ]
             elif step == 2:
@@ -140,9 +194,15 @@ class DemoModel:
                     call("read_file", path="README.md"),
                 ]
             elif step == 3:
-                calls = [call("read_file", path="pyproject.toml")]
+                calls = [
+                    call("read_file", path="pyproject.toml"),
+                    call("check_project", path="pyproject.toml"),
+                ]
             elif step == 4:
-                calls = [call("task_update", task_id=1, status="completed")]
+                calls = [
+                    call("read_file", path="ember/notes.py"),
+                    call("task_update", task_id=1, status="completed"),
+                ]
             else:
                 calls = []
             if calls:
@@ -156,23 +216,40 @@ class DemoModel:
             for block in msg["content"]
             if block.get("type") == "tool_result"
         ]
-        config = next(
-            (block for block in reversed(results) if block["tool_use_id"].endswith("-3-read_file")),
-            None,
-        )
-        verified = config is not None and not config.get("is_error")
-        version = (
-            "Python 3.12 或更高版本（pyproject.toml）"
-            if verified
-            else "未获准读取依赖文件，Python 版本待确认"
-        )
-        text = (
-            f"1. {version}。\n"
-            "2. 在项目根目录运行 python -m ember（README.md）。\n"
-            "3. 运行 python -m pytest（README.md）。"
-        )
-        if not followup:
-            text += "\n\n建议补一条测试：空笔记库首次启动时，应显示空列表并正常退出。"
+
+        # 离线演示也只引用实际收到的工具结果
+        def result(suffix: str) -> str:
+            for block in reversed(results):
+                if block["tool_use_id"].endswith(suffix):
+                    return "" if block.get("is_error") else str(block["content"])
+            return ""
+
+        if not example:
+            listing = result("-1-list_dir")
+            text = (
+                f"当前目录包含\n{listing}"
+                if listing
+                else "工作区为空。可以先讨论项目结构和实现思路。"
+            )
+        else:
+            check = result("-3-check_project") or "未完成配置检查"
+            readme = result("-2-read_file")
+            source = result("-4-read_file")
+            text = (
+                "1. "
+                + check
+                + "\n2. "
+                + ("启动命令 python -m ember" if "python -m ember" in readme else "启动方式待核对")
+            )
+            text += "\n3. " + (
+                "验证命令 python -m pytest" if "python -m pytest" in readme else "测试方式待核对"
+            )
+            if not followup and "return notes[0]" in source:
+                text += (
+                    "\n\nember/notes.py 直接读取第一个元素，空列表会触发 IndexError。"
+                    "建议先判断列表是否为空，空时返回「暂无笔记」。"
+                    "当前仅做只读分析，未修改文件或执行测试。"
+                )
         for i in range(0, len(text), 4):
             await asyncio.sleep(self.delay)
             await bus.publish(
