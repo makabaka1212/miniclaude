@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mini_claude.core.tools.base import BaseTool, ToolResult
 from mini_claude.web.cart import check_cart
 from mini_claude.web.lifecycle import BoundExecutor, Executor
+from mini_claude.web.node_demo import ARTIFACT, BUILD, evidence
 from mini_claude.web.quota import COMMIT, MESSAGES, QuotaExceeded, usage
 from mini_claude.web.workspace import Workspace, inspect_path, parts
 
@@ -336,4 +337,13 @@ class Bash(BaseTool):
                 )
         if self.workspace.template == "cart":
             result["cart_check"] = check_cart(parsed.command, files, result)
+        if self.workspace.template == "node":
+            size = None
+            if (
+                parsed.command.strip() == BUILD
+                and not failure
+                and (receipt.files or {}).get(ARTIFACT)
+            ):
+                size = (self.workspace.root / ARTIFACT).stat().st_size
+            result["node_check"] = evidence(parsed.command, result, size)
         return ToolResult(json.dumps(result, ensure_ascii=False), bool(failure), failure)

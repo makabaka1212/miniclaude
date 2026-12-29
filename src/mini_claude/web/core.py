@@ -22,6 +22,7 @@ from mini_claude.web.cart import GUIDE
 from mini_claude.web.demo import DemoPermissions, demo_tools
 from mini_claude.web.lifecycle import Executor, SandboxPool
 from mini_claude.web.model import SYSTEM, RuntimeModel
+from mini_claude.web.node_demo import GUIDE as NODE_GUIDE
 from mini_claude.web.sandbox import SandboxClient
 from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
@@ -47,7 +48,7 @@ class Submit(BaseModel):
 
 class CreateSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    template: Literal["blank", "ember", "cart"] = "ember"
+    template: Literal["blank", "ember", "cart", "node"] = "ember"
 
 
 class Approval(BaseModel):
@@ -322,7 +323,7 @@ class DemoCore:
                 run_id=rid,
                 prior_messages=self.store.context(sid),
                 system_prompt_override=SYSTEM
-                + ("\n" + GUIDE if project.template == "cart" else ""),
+                + {"cart": "\n" + GUIDE, "node": "\n" + NODE_GUIDE}.get(project.template, ""),
             )
             if result.status == "success" and result.result.strip():
                 messages = [{"role": "user", "content": question}, *result.messages]

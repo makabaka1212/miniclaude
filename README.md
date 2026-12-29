@@ -35,6 +35,8 @@ docker compose ps
 
 按[沙箱配置与验收记录](docs/sandbox.md)构建第四批镜像并启用执行服务。在空白会话中点击「验证 Python 和 Node.js 依赖」，发送后分别批准 pip、npm 安装和运行命令。命令卡片显示工具输出、退出码、耗时和文件变更。当前受控目录包含 six、idna、is-number 和 dayjs 的固定版本，访客代码全程断网。
 
+点击「构建 Node.js 活动看板」，发送预填问题。首次按提示批准安装 is-number，再逐条批准 `npm test` 和 `npm run build`。本轮分别显示单元测试与静态构建结果。在「当前文件」中打开 `dist/index.html` 即可查看生成的源码。再次运行时可沿用原有依赖。
+
 同一会话复用实例，空闲 10 分钟后自动停止。容量已满时可提前回收其他会话的空闲实例。源码、依赖和产物在停机后保留，单工作区默认限 1 GiB，全站默认限 10 GiB。测试时可设置 `MINI_TEST_SANDBOX=1` 使用本地受控测试源，同时设置 `MINI_TEST_REGISTRY=1` 可验证固定的官方制品。
 
 ## 演示 Python 购物车修复

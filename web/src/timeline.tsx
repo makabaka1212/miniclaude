@@ -70,6 +70,10 @@ export type Trace = {
     tool_use_id?: string;
     elapsed_ms?: number;
     exit_code?: number;
+    node_check?: {
+      step: "test" | "build";
+      status: "passed" | "failed" | "unverified";
+    };
     changed?: string[];
     notice?: string;
     decision?: string;
@@ -180,6 +184,24 @@ function info(call: Call, busy: boolean) {
     summary: [start.data.path, end?.data.summary].filter(Boolean).join(" · "),
     state: failed ? "fail" : end ? "ok" : "",
   };
+}
+
+export function NodeChecks({ events }: { events: Trace[] }) {
+  const checks = { test: "unverified", build: "unverified" };
+  for (const { data } of events) {
+    if (data.node_check) checks[data.node_check.step] = data.node_check.status;
+  }
+  const labels: Record<string, string> = {
+    passed: "通过",
+    failed: "失败",
+    unverified: "未验证",
+  };
+  return (
+    <div className="node-checks" aria-label="本轮验证结果">
+      <span data-state={checks.test}>单元测试 · {labels[checks.test]}</span>
+      <span data-state={checks.build}>静态构建 · {labels[checks.build]}</span>
+    </div>
+  );
 }
 
 export function ToolCards({

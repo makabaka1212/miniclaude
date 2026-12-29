@@ -21,6 +21,8 @@ from mini_claude.core.tools.builtin import TaskCreateTool, TaskGetTool, TaskList
 from mini_claude.core.tools.registry import ToolRegistry
 from mini_claude.web.cart import GUIDE, cart_step
 from mini_claude.web.lifecycle import Executor
+from mini_claude.web.node_demo import GUIDE as NODE_GUIDE
+from mini_claude.web.node_demo import node_step
 from mini_claude.web.sandbox import Bash, BashParams
 from mini_claude.web.store import DemoStore
 from mini_claude.web.workspace import TRUNCATED, Workspace, parts
@@ -263,6 +265,11 @@ class DemoModel:
             m for m in reversed(messages) if m["role"] == "user" and isinstance(m["content"], str)
         )
         followup = messages[0] is not question and "三行" in str(question["content"])
+        if system and NODE_GUIDE in system:
+            answer = node_step(messages, run_id)
+            if answer.tool_calls:
+                return answer
+            return await self.stream(bus, run_id, answer.text)
         if system and GUIDE in system:
             answer = cart_step(messages, str(question["content"]), run_id)
             if answer.tool_calls:

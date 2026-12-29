@@ -12,6 +12,7 @@ from typing import Any
 
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.web.cart import CART, COMMAND
+from mini_claude.web.node_demo import NODE
 from mini_claude.web.quota import COMMIT, Quota, QuotaExceeded, usage
 
 MAX_BYTES = 32 * 1024
@@ -32,6 +33,14 @@ TEMPLATES = [
         "summary": "复现折扣错误，审阅修复并运行原测试",
         "prompt": f"请先运行 {COMMAND} 复现购物车折扣错误，结合失败断言和源码定位原因。"
         "只修改 cart.py，保留原测试，再用相同命令复测并对比结果。",
+    },
+    {
+        "id": "node",
+        "name": "Node.js 活动看板",
+        "summary": "测试名额计算并生成静态 HTML",
+        "prompt": "请检查当前项目的 is-number 依赖，缺少时从受控源安装 7.0.0。"
+        "分别执行 npm test 和 npm run build，测试失败也继续构建。"
+        "请分别报告结果，并核对 dist/index.html。",
     },
 ]
 # 信任的模板只包含普通 UTF-8 文本，每个新会话单独落盘
@@ -95,7 +104,7 @@ class Workspace:
     @contextmanager
     # 模板未通过容量校验或数据库提交失败时回滚整个新副本
     def create_files(self) -> Iterator[None]:
-        templates = {"blank": {}, "ember": EMBER, "cart": CART}
+        templates = {"blank": {}, "ember": EMBER, "cart": CART, "node": NODE}
         if self.template not in templates:
             raise HandlerError(422, "INVALID_TEMPLATE")
         created = False

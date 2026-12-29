@@ -7,10 +7,11 @@ from typing import Any
 
 from mini_claude.web.cart import GUIDE
 from mini_claude.web.model import SYSTEM
+from mini_claude.web.node_demo import GUIDE as NODE_GUIDE
 from mini_claude.web.workspace import TRUNCATED, parts
 
 MAX_PREVIEW = 4096
-INSTRUCTIONS = (SYSTEM + "\n" + GUIDE).splitlines()
+INSTRUCTIONS = (SYSTEM + "\n" + GUIDE + "\n" + NODE_GUIDE).splitlines()
 _FIELDS = {
     "read_file": ("path",),
     "write_file": ("path",),
@@ -135,6 +136,8 @@ def tool_data(raw: dict[str, Any]) -> dict[str, Any]:
         )
         if "notice" in receipt:
             data["notice"] = receipt["notice"]
+        if receipt.get("node_check"):
+            data["node_check"] = receipt["node_check"]
         if receipt.get("cart_check"):
             label = {
                 "passed": "原测试 3 项通过",

@@ -145,8 +145,10 @@ async function main() {
     if (
       process.env.MINI_TEST_SANDBOX === "1" &&
       process.env.MINI_TEST_REGISTRY === "1"
-    )
+    ) {
       await verifyPackages(pages[0]);
+      await verifyNode(pages[0]);
+    }
     console.log("HTTPS + WSS browser regression passed");
   } finally {
     await browser?.close();
@@ -254,6 +256,42 @@ async function verifyPackages(page) {
   );
   assert.equal(await page.locator(".tool-card.fail").count(), 0);
   console.log("Verified pip, npm and offline imports in browser");
+}
+
+// 逐项核对本轮的两项结论和只读产物，切换到其他会话后验证记录隔离。
+async function verifyNode(page) {
+  await page.getByRole("button", { name: "新建会话" }).click();
+  await page.getByRole("button", { name: /构建 Node.js 活动看板/ }).click();
+  assert.match(await page.locator("textarea:enabled").inputValue(), /npm test/);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("group", { name: "工具审批" });
+  const checks = page.locator(".node-checks");
+  for (const value of [
+    "npm install is-number@7.0.0",
+    "npm test",
+    "npm run build",
+  ]) {
+    await card
+      .getByLabel("完整 Bash 命令")
+      .filter({ hasText: value })
+      .waitFor({ timeout: 25000 });
+    assert.match(await checks.innerText(), /静态构建 · 未验证/);
+    await card.getByRole("button", { name: "仅允许本次" }).click();
+  }
+  await page.getByText("已保存", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "dist", exact: true }).click();
+  await page.getByRole("button", { name: "index.html", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  assert.match(await dialog.innerText(), /<strong>剩余 7 个名额<\/strong>/);
+  assert.equal(await dialog.locator("iframe").count(), 0);
+  await page.reload();
+  await page.getByText("静态构建 · 通过", { exact: true }).waitFor();
+  assert.match(await checks.innerText(), /单元测试 · 通过/);
+  await page.getByRole("button", { name: "新建会话" }).click();
+  await page.getByRole("button", { name: /从空白开始/ }).click();
+  await page.getByText("工作区为空", { exact: true }).waitFor();
+  assert.equal(await checks.count(), 0);
+  console.log("Node tests, build and read-only artifact passed");
 }
 
 // 两个独立访客争用同一名额，断线、切换会话和刷新均不得产生第二轮。

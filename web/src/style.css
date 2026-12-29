@@ -617,6 +617,27 @@ textarea {
 .files .source {
   font-family: Consolas, "Microsoft YaHei", monospace;
 }
+.node-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+  color: var(--gray);
+  font-size: 13px;
+}
+.node-checks span {
+  border-radius: 6px;
+  background: #f2f3f0;
+  padding: 5px 9px;
+}
+.node-checks [data-state="passed"] {
+  color: #165a34;
+  background: #e6f5ea;
+}
+.node-checks [data-state="failed"] {
+  color: #982f2c;
+  background: #ffece7;
+}
 .tool-body {
   padding: 6px 15px 5px;
 }

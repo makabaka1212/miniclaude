@@ -5,6 +5,7 @@ import {
   ReviewBody,
   type Review,
   ToolCards,
+  NodeChecks,
   subscribe,
   timeline,
   terminal,
@@ -404,9 +405,11 @@ function App() {
   const current = sessions.find((s) => s.sid === sid);
   const template = templates.find((t) => t.id === current?.template);
   const followText =
-    template?.id === "cart"
-      ? "刚才的修复依据是什么？请对比两次测试结果。"
-      : "把刚才的启动步骤压缩为三行";
+    template?.id === "node"
+      ? "请复用已安装的依赖，重新运行 npm test 和 npm run build，核对产物。"
+      : template?.id === "cart"
+        ? "刚才的修复依据是什么？请对比两次测试结果。"
+        : "把刚才的启动步骤压缩为三行";
   const busy = last?.status === "running";
   const selected = runs.find((run) => run.rid === focused) ?? last;
   const previous = selected && selected.rid !== last?.rid ? selected.rid : "";
@@ -802,11 +805,18 @@ function App() {
                     >
                       <Icon i="terminal" />
                       <div>
-                        {t.id === "cart"
-                          ? "修复 Python 购物车"
-                          : "修复示例项目"}
+                        {t.id === "node"
+                          ? "构建 Node.js 活动看板"
+                          : t.id === "cart"
+                            ? "修复 Python 购物车"
+                            : "修复示例项目"}
                         <small>
-                          {t.id === "cart" ? "pytest" : t.name} · {t.summary}
+                          {t.id === "node"
+                            ? "npm"
+                            : t.id === "cart"
+                              ? "pytest"
+                              : t.name}{" "}
+                          · {t.summary}
                         </small>
                       </div>
                       <Icon i="arrow" />
@@ -851,6 +861,9 @@ function App() {
                     第 {index + 1} 轮 · 查看执行
                   </button>
                 </h4>
+                {template?.id === "node" && (
+                  <NodeChecks events={traces[r.rid] || []} />
+                )}
                 <ToolCards
                   events={traces[r.rid] || []}
                   busy={r.status === "running"}
