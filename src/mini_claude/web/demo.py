@@ -74,7 +74,10 @@ def demo_tools(manager: TaskManager) -> ToolRegistry:
 
 class DemoPermissions(PermissionManager):
     # 禁止加载个人授权文件，待审批集合仅在单轮内有效
-    def __init__(self, timeout: float) -> None:
+    def __init__(self, session_id: str, timeout: float) -> None:
+        if not session_id.strip():
+            raise ValueError("missing web session id")
+        self.session_id = session_id
         super().__init__({"read_file": ToolPolicy(PermissionDecision.ASK)}, timeout_s=timeout)
 
     # 任务与 README 自动通过，依赖文件必须交给本轮独立的审批管理器
@@ -86,6 +89,8 @@ class DemoPermissions(PermissionManager):
         session_id: str,
         event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> tuple[bool, str]:
+        if session_id != self.session_id or not tool_use_id:
+            return False, "auto_deny"
         if tool_name in {"task_get", "task_list", "task_create", "task_update", "list_dir"}:
             return True, "auto_allow"
         if tool_name == "read_file" and params == {"path": "README.md"}:

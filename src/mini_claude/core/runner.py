@@ -69,9 +69,13 @@ class AgentRunner:
         permission_manager: PermissionManager | None = None,
         mcp_manager: McpServerManager | None = None,
         isolated_tools: Callable[[TaskManager], ToolRegistry] | None = None,
+        isolated_session_id: str = "",
     ) -> None:
         if isolated_tools is not None and (provider is None or permission_manager is None):
             raise ValueError("isolated runs require an explicit provider and permission manager")
+        if (isolated_tools is not None) != bool(isolated_session_id.strip()):
+            raise ValueError("isolated tools require their own nonempty session id")
+        self._isolated_session_id = isolated_session_id
         self._isolated_tools = isolated_tools
         self._config = config
         self._bus = bus
@@ -217,7 +221,7 @@ class AgentRunner:
                         self._trace,
                         include_payload=self._config.trace.include_llm_payload,
                     )
-                session_id_str = session.id if session is not None else ""
+                session_id_str = session.id if session is not None else self._isolated_session_id
                 child_runs_dir = (
                     store.runs_dir(session.id)
                     if session is not None and store is not None

@@ -15,7 +15,7 @@ from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.runner import AgentRunner
-from mini_claude.web.demo import DemoPermissions, demo_tools
+from mini_claude.web.demo import FILES, DemoPermissions, demo_tools
 from mini_claude.web.model import SYSTEM, RuntimeModel
 from mini_claude.web.store import DemoStore, new_id
 
@@ -143,11 +143,15 @@ class DemoCore:
         kind = str(raw["type"])
         data: dict[str, Any] = {}
         if kind == "permission.requested":
+            if raw["session_id"] != permissions.session_id:
+                return
             item = Pending(new_id(), raw["tool_use_id"], time.time() + self.timeout, permissions)
             self.pending[rid] = item
             data = item.public()
         elif kind in {"permission.granted", "permission.denied"}:
-            self.pending.pop(rid, None)
+            current = self.pending.get(rid)
+            if current and current.tool_id == raw["tool_use_id"]:
+                self.pending.pop(rid)
             data["decision"] = raw["decision"]
         elif kind.startswith("tool.call_"):
             data = {
@@ -158,9 +162,20 @@ class DemoCore:
             if kind == "tool.call_started" and raw["tool_name"] == "read_file":
                 if raw["params"].get("path") in ("README.md", "pyproject.toml"):
                     data["path"] = raw["params"]["path"]
-            if kind == "tool.call_finished" and raw["tool_name"] in ("task_create", "task_update"):
-                task = json.loads(raw["output"])
-                data["task"] = {k: task[k] for k in ("id", "subject", "status")}
+            if kind == "tool.call_finished":
+                name = raw["tool_name"]
+                if name in ("task_create", "task_update", "task_get"):
+                    task = json.loads(raw["output"])
+                    data["task"] = {k: task[k] for k in ("id", "subject", "status")}
+                    data["summary"] = f"任务 #{task['id']} · {task['status']}"
+                elif name == "read_file":
+                    for path, content in FILES.items():
+                        if raw["output"] == content:
+                            data["summary"] = f"{path} · {len(content.splitlines())} 行"
+                elif name == "list_dir":
+                    data["summary"] = f"{len(FILES)} 个示例文件"
+                elif name == "task_list":
+                    data["summary"] = "已读取任务清单"
         elif kind == "llm.token":
             data["token"] = raw["token"]
         elif kind == "llm.usage":
@@ -174,7 +189,7 @@ class DemoCore:
 
     # 执行与 WebSocket 解耦，异常或取消后清除审批并保留上次已提交历史
     async def execute(self, sid: str, rid: str, question: str) -> None:
-        permissions = DemoPermissions(self.timeout)
+        permissions = DemoPermissions(sid, self.timeout)
 
         # 绑定本轮的审批管理器和网页事件投影
         async def capture(event: BaseModel) -> None:
@@ -190,6 +205,7 @@ class DemoCore:
                 extra_handlers=[capture],
                 permission_manager=permissions,
                 isolated_tools=demo_tools,
+                isolated_session_id=sid,
                 runs_dir=self.store.root / "sessions" / sid / "runs",
             )
             result = await runner.run_and_capture(

@@ -12,6 +12,7 @@ type Trace = {
   data: {
     token?: string;
     path?: string;
+    summary?: string;
     tool_name?: string;
     tool_use_id?: string;
     elapsed_ms?: number;
@@ -180,7 +181,8 @@ function Activity({
               <b />
               <div>
                 {names[e.data.tool_name!] ?? e.data.tool_name}
-                <span>{e.data.path || e.data.tool_name}</span>
+                <span>{e.data.tool_name}{(end?.data.summary || e.data.path)
+                  ? " · " + (end?.data.summary || e.data.path) : ""}</span>
               </div>
               <small>
                 {failed
@@ -188,7 +190,7 @@ function Activity({
                     ? "已拒绝"
                     : "失败"
                   : end
-                    ? end.data.elapsed_ms + " ms"
+                    ? "完成 · " + end.data.elapsed_ms + " ms"
                     : busy
                       ? "进行中"
                       : "已停止"}
@@ -327,7 +329,7 @@ function App() {
         if (!stopped) setLink("已连接");
       };
       socket.onmessage = async (message) => {
-        if (stopped) return;
+        if (stopped || selection.current !== sid) return;
         const batch: Batch = JSON.parse(message.data);
         const fresh: Trace[] = [];
         let gap = false;
@@ -427,9 +429,9 @@ function App() {
       await api(`/runs/${last.rid}/approvals/${pending.aid}`, {
         decision: choice,
       });
-      setPending(null);
+      setPending((current) => current?.aid === pending.aid ? null : current);
     } catch (e) {
-      notice(e);
+      if (selection.current === sid) notice(e);
     } finally {
       setApprovalBusy(false);
     }

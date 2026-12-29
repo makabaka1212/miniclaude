@@ -13,7 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from mini_claude.core.bus.envelope import HandlerError
 from mini_claude.core.task.manager import TaskManager
 from mini_claude.web.app import COOKIE, ORIGIN, create_app
-from mini_claude.web.demo import DemoRead, demo_tools
+from mini_claude.web.demo import DemoPermissions, DemoRead, demo_tools
 from mini_claude.web.store import DemoStore
 
 HEADERS = {"Origin": ORIGIN, "X-Mini-Request": "local"}
@@ -77,9 +77,28 @@ def test_two_guests(tmp_path: Path, free_port: int) -> None:
         assert c.post(send, json=dict(MSG, client_msg_id="busy")).status_code == 409
         approval = f"/api/runs/{rid}/approvals/{aid}"
         yes = {"decision": "allow_once"}
+        other = c.post("/api/sessions").json()["session_id"]
+        other_url = f"/api/sessions/{other}"
+        other_rid = c.post(other_url + "/messages", json=MSG).json()["run_id"]
+        _, other_aid = waiting(c, other_rid)
+        assert c.get(url).json()["pending"]["aid"] == aid != other_aid
+        assert c.post(f"/api/runs/{rid}/approvals/{other_aid}", json=yes).status_code == 409
+        assert c.post(f"/api/runs/{other_rid}/approvals/{other_aid}", json=yes).is_success
+        other_events = collect(c, other_rid)
+        assert [
+            e["data"]["summary"]
+            for e in other_events
+            if e["type"] == "tool.call_finished" and e["data"]["tool_name"] == "read_file"
+        ] == [
+            "README.md · 2 行",
+            "pyproject.toml · 3 行",
+        ]
+        assert c.get(other_url).json()["pending"] is None
+        assert c.get(url).json()["pending"]["aid"] == aid
         c.post("/api/guest")
         assert c.get("/api/sessions").json()["sessions"] == []
         assert c.get(url).status_code == 404
+        assert c.get(other_url).json() == c.get("/api/sessions/unknown").json()
         assert c.post(approval, json=yes).status_code == 404
         with pytest.raises(WebSocketDisconnect):
             with c.websocket_connect(f"{WS}/ws/runs/{rid}", headers=HEADERS) as ws:
@@ -111,9 +130,28 @@ def test_two_guests(tmp_path: Path, free_port: int) -> None:
         assert len(runs) == 2 and len(runs[1]["answer"].splitlines()) == 3
         assert "3.12" in runs[1]["answer"]
         for file in tmp_path.rglob("events.jsonl"):
-            assert {
-                json.loads(line)["run_id"] for line in file.read_text(encoding="utf8").splitlines()
-            } == {file.parent.name}
+            records = [json.loads(line) for line in file.read_text(encoding="utf8").splitlines()]
+            assert {event["run_id"] for event in records} == {file.parent.name}
+            if file.parent.name in (rid, other_rid, br):
+                requests = [e for e in records if e["type"] == "permission.requested"]
+                assert [e["session_id"] for e in requests] == [file.parents[2].name]
+                assert (file.parent / ".tasks").is_dir()
+
+
+# 功能：拒绝缺少会话或错配到另一会话的工具请求
+# 设计：直接传入本应自动允许的操作，确认身份检查先于工具策略执行
+async def test_permission_binding() -> None:
+    with pytest.raises(ValueError):
+        DemoPermissions("", 60)
+
+    # 错配请求不应产生可供操作的审批
+    async def unexpected(event: dict[str, Any]) -> None:
+        pytest.fail(str(event))
+
+    manager = DemoPermissions("first", 60)
+    for sid in ("", "second"):
+        allowed, _ = await manager.check_and_wait("tool", "list_dir", {}, sid, unexpected)
+        assert not allowed
 
 
 # 功能：超时默认拒绝，未完成的运行重启后不自动执行
