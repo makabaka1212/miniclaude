@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mini_claude.core.transport.socket_client import IpcError, SocketClient
 from mini_claude.core.transport.socket_server import SocketServer
-from mini_claude.web.core import Approval, CreateSession, DemoCore, Submit
+from mini_claude.web.core import Approval, CreateSession, DemoCore, Submit, renew_guest
 from mini_claude.web.lifecycle import Executor
 from mini_claude.web.model import open_model
 from mini_claude.web.store import GUEST_TTL
@@ -111,6 +111,8 @@ def create_app(
         ):
             return Response(status_code=403)
         response: Response = await call_next(request)
+        if getattr(request.state, "renew", False) and response.status_code < 300:
+            set_guest(response, request.cookies[cookie])
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
@@ -134,6 +136,7 @@ def create_app(
 
     # 统一将 Core 的业务错误映射为 HTTP 状态，不向前端返回内部异常或调用凭证
     async def rpc(request: Request, op: str, **data: Any) -> dict[str, Any]:
+        request.state.renew = op != "renew" and renew_guest(op, data.get("passive", False))
         try:
             async with asyncio.timeout(5), connect() as client:
                 return await client.send_command(
@@ -146,7 +149,7 @@ def create_app(
                     },
                 )
         except IpcError as exc:
-            if exc.code in {400, 401, 403, 404, 409, 422, 429, 503}:
+            if exc.code in {400, 401, 403, 404, 409, 410, 422, 429, 503}:
                 raise HTTPException(exc.code, str(exc).split("] ", 1)[-1]) from None
         except OSError:
             pass
@@ -157,19 +160,29 @@ def create_app(
     async def model(request: Request) -> dict[str, Any]:
         return await rpc(request, "model")
 
-    @app.post("/api/guest")
-    # 默认续期，只有主动切换访客才丢弃当前身份
-    async def guest(request: Request, response: Response, fresh: bool = False) -> dict[str, bool]:
-        data = await rpc(request, "guest", token="" if fresh else request.cookies.get(cookie, ""))
+    # 写入匿名凭证时始终使用相同的浏览器限制
+    def set_guest(response: Response, token: str) -> None:
         response.set_cookie(
             cookie,
-            data["token"],
+            token,
             secure=secure,
             httponly=True,
             samesite="strict",
             max_age=GUEST_TTL,
             path="/",
         )
+
+    @app.post("/api/guest")
+    # 默认续期，只有主动切换访客才丢弃当前身份
+    async def guest(
+        request: Request, response: Response, fresh: bool = False, renew: bool = False
+    ) -> dict[str, bool]:
+        data = await rpc(
+            request,
+            "renew" if renew else "guest",
+            token="" if fresh else request.cookies.get(cookie, ""),
+        )
+        set_guest(response, data["token"])
         return {"ok": True}
 
     @app.get("/api/sessions")
@@ -194,8 +207,15 @@ def create_app(
 
     @app.get("/api/sessions/{sid}/files")
     # 直接只读浏览会话工作区，不占用运行名额
-    async def files(request: Request, sid: str, path: str = ".") -> dict[str, Any]:
-        return await rpc(request, "files", sid=sid, path=path)
+    async def files(
+        request: Request, sid: str, path: str = ".", passive: bool = False
+    ) -> dict[str, Any]:
+        return await rpc(request, "files", sid=sid, path=path, passive=passive)
+
+    @app.post("/api/sessions/{sid}/open")
+    # 主动选择会话与自动恢复历史使用不同入口
+    async def open_session(request: Request, sid: str) -> dict[str, Any]:
+        return await rpc(request, "open", sid=sid)
 
     @app.get("/api/sessions/{sid}")
     # 恢复会话与待审批状态

@@ -86,6 +86,28 @@ def inspect_path(path: Path) -> os.stat_result:
     return info
 
 
+# 只处理服务端生成的会话目录，重试时允许部分路径已经删除
+def remove_session(root: Path, sid: str) -> None:
+    if not re.fullmatch("[0-9a-f]{32}", sid):
+        raise ValueError("invalid session id")
+    with COMMIT:
+        for parent in (root / "workspaces", root / "sessions"):
+            try:
+                inspect_path(parent)
+            except FileNotFoundError:
+                continue
+            targets = [parent / sid]
+            if parent.name == "workspaces":
+                targets.append(parent / (".previous-" + sid))
+                targets.extend(parent.glob(".incoming-" + sid + "-*"))
+            for target in targets:
+                try:
+                    inspect_path(target)
+                except FileNotFoundError:
+                    continue
+                shutil.rmtree(target)
+
+
 class Workspace:
     # 唯一存储键由已核验归属的服务端会话编号构成
     def __init__(self, root: Path, sid: str, template: str, quota: Quota | None = None) -> None:

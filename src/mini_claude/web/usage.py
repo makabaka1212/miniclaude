@@ -16,7 +16,7 @@ BEIJING = timezone(timedelta(hours=8))
 FLASH_VERSION = "deepseek-flash-2026-12-29"
 FLASH_MODELS = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
 
-# 独立保留匿名对账记录，随机运行编号不依赖会话外键，不复制身份或请求正文
+# 有效会话保留请求回执，清理后只留下按月合并的匿名总数
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS model_attempts(
     rid TEXT NOT NULL, step INTEGER NOT NULL, attempt INTEGER NOT NULL,
@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS model_attempts(
     cost_nano INTEGER, PRIMARY KEY(rid,step,attempt)
 );
 CREATE INDEX IF NOT EXISTS usage_month ON model_attempts(month);
+CREATE TABLE IF NOT EXISTS retired_months(
+    month TEXT PRIMARY KEY, calls INTEGER, pending INTEGER, input_tokens INTEGER,
+    cache_read_input_tokens INTEGER, output_tokens INTEGER, unpriced INTEGER, amount INTEGER
+);
 """
 
 # 只汇总最终回执，缺少回执的请求计入次数但不填造用量
@@ -107,13 +111,39 @@ class UsageLedger:
         return settle
 
 
-# 仅供服务端离线对账，费用只含有费率且已回执的部分
+TOTALS = PUBLIC_TOTALS + ", COUNT(ordinary)-COUNT(cost_nano) AS unpriced, SUM(cost_nano) AS amount"
+
+
+# 在删除轮次的同一个事务中合并月度数字，再移除带运行和供应商标识的明细
+def archive(db: sqlite3.Connection, sid: str) -> None:
+    where = "rid IN (SELECT rid FROM runs WHERE sid=?)"
+    db.execute(
+        f"""INSERT INTO retired_months
+            SELECT month, {TOTALS} FROM model_attempts a WHERE {where} GROUP BY month
+            ON CONFLICT(month) DO UPDATE SET
+            calls=calls+excluded.calls, pending=pending+excluded.pending,
+            input_tokens=input_tokens+excluded.input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens+excluded.cache_read_input_tokens,
+            output_tokens=output_tokens+excluded.output_tokens,
+            unpriced=unpriced+excluded.unpriced,
+            amount=CASE WHEN amount IS NOT NULL OR excluded.amount IS NOT NULL
+                        THEN COALESCE(amount,0)+COALESCE(excluded.amount,0) END""",
+        (sid,),
+    )
+    db.execute(f"DELETE FROM model_attempts WHERE {where}", (sid,))
+
+
+# 仅供服务端离线对账，在一个快照合并有效会话和已清理会话
 def monthly(db: sqlite3.Connection, month: str) -> dict[str, Any]:
     row = db.execute(
-        f"""SELECT {PUBLIC_TOTALS},
-            COUNT(ordinary)-COUNT(cost_nano) AS unpriced, SUM(cost_nano) AS amount
-            FROM model_attempts a WHERE month=?""",
-        (month,),
+        f"""SELECT SUM(calls) calls, SUM(pending) pending, SUM(input_tokens) input_tokens,
+            SUM(cache_read_input_tokens) cache_read_input_tokens, SUM(output_tokens) output_tokens,
+            SUM(unpriced) unpriced, SUM(amount) amount FROM (
+                SELECT {TOTALS} FROM model_attempts a WHERE month=?
+                UNION ALL SELECT calls,pending,input_tokens,cache_read_input_tokens,
+                output_tokens,unpriced,amount FROM retired_months WHERE month=?
+            )""",
+        (month, month),
     )
     result = dict(zip([column[0] for column in row.description], row.fetchone(), strict=True))
     amount = result.pop("amount")

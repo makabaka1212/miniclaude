@@ -6,6 +6,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,10 @@ from mini_claude.web import usage
 from mini_claude.web.quota import Quota
 from mini_claude.web.workspace import Workspace
 
-GUEST_TTL = 86400
+SESSION_TTL = 24 * 3600
+GUEST_TTL = 7 * SESSION_TTL
+RUNNING = "EXISTS(SELECT 1 FROM runs WHERE sid=s.sid AND status='running')"
+EXPIRED = f"s.updated<=? AND NOT {RUNNING}"
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS guests(
@@ -23,7 +27,7 @@ CREATE TABLE IF NOT EXISTS guests(
 CREATE TABLE IF NOT EXISTS sessions(
     sid TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES guests,
     template TEXT NOT NULL DEFAULT 'ember',
-    title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL
+    title TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, purging INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS by_owner ON sessions(owner, updated DESC);
 CREATE TABLE IF NOT EXISTS session_rules(
@@ -57,32 +61,39 @@ def digest(token: str) -> str:
 
 class DemoStore:
     # 在单一 Core 中打开独立数据库，把上次未正常结束的运行标为中断
-    def __init__(self, root: Path, *, max_concurrent_runs: int = 1) -> None:
+    def __init__(
+        self, root: Path, *, max_concurrent_runs: int = 1, clock: Callable[[], float] = time.time
+    ) -> None:
         if max_concurrent_runs < 1:
             raise ValueError("MINI_WEB_MAX_CONCURRENT_RUNS must be positive")
         self.max_concurrent_runs = max_concurrent_runs
+        self.clock = clock
         self.quota = Quota.configured()
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self.db = sqlite3.connect(root / "demo.sqlite3")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA + usage.SCHEMA)
-        if "template" not in {
-            column[1] for column in self.db.execute("PRAGMA table_info(sessions)")
-        }:
+        columns = {column[1] for column in self.db.execute("PRAGMA table_info(sessions)")}
+        if "purging" not in columns:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN purging INTEGER NOT NULL DEFAULT 0")
+        if "template" not in columns:
             with self.db:
                 self.db.execute("ALTER TABLE sessions ADD COLUMN template TEXT")
         # 兼容旧版固定示例，迁移中断时只处理尚未初始化的会话
         for row in self.db.execute("SELECT sid FROM sessions WHERE template IS NULL").fetchall():
             project = Workspace(root, row["sid"], "ember", self.quota)
             with project.provision(), self.db:
-                self.db.execute("UPDATE sessions SET template='ember' WHERE sid=?", (row["sid"],))
+                self.db.execute(
+                    "UPDATE sessions SET template='ember',updated=? WHERE sid=?",
+                    (self.clock(), row["sid"]),
+                )
         for row in self.db.execute("SELECT rid FROM runs WHERE status='running'").fetchall():
             self.finish(row["rid"], "interrupted")
 
     # 有效凭证延续原访客，陌生或已过期的值绝不用于注册
     def guest(self, token: str = "") -> str:
-        now = time.time()
+        now = self.clock()
         with self.db:
             if re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
                 updated = self.db.execute(
@@ -96,31 +107,101 @@ class DemoStore:
             return fresh
 
     # 每次业务操作重新校验有效期
-    def owner(self, token: str) -> str:
+    def owner(self, token: str, *, renew: bool = False) -> str:
         owner = digest(token)
+        now = self.clock()
         if not self.db.execute(
-            "SELECT 1 FROM guests WHERE owner=? AND expires>?", (owner, time.time())
+            "SELECT 1 FROM guests WHERE owner=? AND expires>?", (owner, now)
         ).fetchone():
             raise HandlerError(401, "LOGIN_REQUIRED")
+        if renew:
+            with self.db:
+                self.db.execute(
+                    "UPDATE guests SET expires=? WHERE owner=?", (now + GUEST_TTL, owner)
+                )
         return owner
 
     # 会话编号只在当前访客范围内查找
     def check_session(self, owner: str, sid: str) -> Workspace:
         row = self.db.execute(
-            "SELECT template FROM sessions WHERE sid=? AND owner=?", (sid, owner)
+            f"SELECT template, purging OR ({EXPIRED}) AS expired "
+            "FROM sessions s WHERE sid=? AND owner=?",
+            (self.clock() - SESSION_TTL, sid, owner),
         ).fetchone()
         if row is None:
             raise HandlerError(404, "NOT_FOUND")
+        if row["expired"]:
+            raise HandlerError(410, "SESSION_EXPIRED")
         return Workspace(self.root, sid, row["template"], self.quota)
+
+    # 主动访问时重新核对，迟到的请求不得更新已经失效的会话
+    def touch(self, owner: str, sid: str) -> None:
+        with self.db:
+            now = self.clock()
+            if not self.db.execute(
+                "UPDATE sessions AS s SET updated=? WHERE sid=? AND owner=? "
+                f"AND NOT purging AND NOT ({EXPIRED})",
+                (now, sid, owner, now - SESSION_TTL),
+            ).rowcount:
+                self.check_session(owner, sid)
+
+    # 只对已经核验通过且仍在执行的本轮审批续期
+    def decided(self, rid: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE sessions SET updated=? "
+                "WHERE sid=(SELECT sid FROM runs WHERE rid=? AND status='running')",
+                (self.clock(), rid),
+            )
+
+    # 过期记录先不可见，持久化清理标志使部分失败可在下次扫描重试
+    def expired(self) -> list[sqlite3.Row]:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM guests WHERE expires<=? "
+                "AND NOT EXISTS(SELECT 1 FROM sessions WHERE owner=guests.owner)",
+                (self.clock(),),
+            )
+            return self.db.execute(
+                f"SELECT sid,owner,updated FROM sessions s WHERE {EXPIRED}",
+                (self.clock() - SESSION_TTL,),
+            ).fetchall()
+
+    # 重新比较候选快照，期间结束任务或发生主动活动均跳过
+    def claim(self, candidate: sqlite3.Row) -> bool:
+        with self.db:
+            return bool(
+                self.db.execute(
+                    "UPDATE sessions AS s SET purging=1 WHERE sid=? AND owner=? "
+                    f"AND updated=? AND {EXPIRED}",
+                    (*candidate, self.clock() - SESSION_TTL),
+                ).rowcount
+            )
+
+    # 确认文件和实例已处置后一次性删除事件、运行、授权及会话
+    def purge(self, sid: str) -> None:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute(
+                f"SELECT 1 FROM sessions s WHERE sid=? AND purging AND NOT {RUNNING}", (sid,)
+            ).fetchone():
+                return
+            usage.archive(self.db, sid)
+            self.db.execute(
+                "DELETE FROM events WHERE rid IN (SELECT rid FROM runs WHERE sid=?)", (sid,)
+            )
+            self.db.execute("DELETE FROM runs WHERE sid=?", (sid,))
+            self.db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
 
     # 查询运行的归属与当前状态，未知编号与越权返回一致
     def check_run(self, owner: str, rid: str) -> str:
         row = self.db.execute(
-            "SELECT status FROM runs JOIN sessions USING(sid) WHERE rid=? AND owner=?",
+            "SELECT status,sid FROM runs JOIN sessions USING(sid) WHERE rid=? AND owner=?",
             (rid, owner),
         ).fetchone()
         if row is None:
             raise HandlerError(404, "NOT_FOUND")
+        self.check_session(owner, row["sid"])
         return str(row["status"])
 
     # 保存服务器已经核验的会话级选择，绝不更新本地权限文件
@@ -141,7 +222,7 @@ class DemoStore:
         with Workspace(self.root, sid, template, self.quota).provision(), self.db:
             self.db.execute(
                 "INSERT INTO sessions(sid,owner,template,updated) VALUES(?,?,?,?)",
-                (sid, owner, template, time.time()),
+                (sid, owner, template, self.clock()),
             )
         return sid
 
@@ -150,10 +231,11 @@ class DemoStore:
         return [
             dict(row)
             for row in self.db.execute(
-                """SELECT sid,title,updated,template,
+                f"""SELECT sid,title,updated,template,
                (SELECT status FROM runs WHERE sid=s.sid ORDER BY rowid DESC LIMIT 1) AS status
-               FROM sessions s WHERE owner=? ORDER BY updated DESC""",
-                (owner,),
+               FROM sessions s WHERE owner=? AND NOT purging AND NOT ({EXPIRED})
+               ORDER BY updated DESC""",
+                (owner, self.clock() - SESSION_TTL),
             )
         ]
 
@@ -209,7 +291,7 @@ class DemoStore:
             ]
             if active >= self.max_concurrent_runs:
                 raise HandlerError(429, "GLOBAL_BUSY")
-            rid, now = new_id(), time.time()
+            rid, now = new_id(), self.clock()
             self.db.execute(
                 "INSERT INTO runs(rid,sid,request,question,status,started) VALUES(?,?,?,?,?,?)",
                 (rid, sid, request, question, "running", now),
@@ -233,12 +315,17 @@ class DemoStore:
         self, rid: str, status: str, answer: str = "", messages: list[dict[str, Any]] | None = None
     ) -> None:
         with self.db:
+            now = self.clock()
             changed = self.db.execute(
                 """UPDATE runs SET status=?,answer=?,messages=?,ended=?
                    WHERE rid=? AND status='running'""",
-                (status, answer, json.dumps(messages or []), time.time(), rid),
+                (status, answer, json.dumps(messages or []), now, rid),
             )
             if changed.rowcount:
+                self.db.execute(
+                    "UPDATE sessions SET updated=? WHERE sid=(SELECT sid FROM runs WHERE rid=?)",
+                    (now, rid),
+                )
                 self.append(rid, f"run.{status}", {})
 
     # 历史补发与实时读取共用同一个查询，避免换流时漏事件

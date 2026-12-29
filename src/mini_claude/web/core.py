@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -27,10 +28,15 @@ from mini_claude.web.sandbox import SandboxClient
 from mini_claude.web.store import DemoStore, new_id
 from mini_claude.web.trace import AnswerStream, public_id, tool_data, visible
 from mini_claude.web.usage import UsageLedger
-from mini_claude.web.workspace import TEMPLATES
+from mini_claude.web.workspace import TEMPLATES, remove_session
 from mini_claude.web.write import WriteFile
 
 logger = logging.getLogger(__name__)
+
+
+# 浏览器与服务端同步刷新访客凭证，和单个会话是否实际续期分开判断
+def renew_guest(op: str, passive: bool) -> bool:
+    return op in {"renew", "create", "submit", "approve", "open"} or (op == "files" and not passive)
 
 
 class Submit(BaseModel):
@@ -62,6 +68,8 @@ class DemoCommand(BaseModel):
     op: Literal[
         "model",
         "guest",
+        "renew",
+        "open",
         "sessions",
         "templates",
         "files",
@@ -74,6 +82,7 @@ class DemoCommand(BaseModel):
     ]
     template: str = "ember"
     path: str = "."
+    passive: bool = False
     token: str = ""
     sid: str = ""
     rid: str = ""
@@ -117,7 +126,9 @@ class DemoCore:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = DemoStore(
-            root, max_concurrent_runs=int(os.getenv("MINI_WEB_MAX_CONCURRENT_RUNS", "1"))
+            root,
+            max_concurrent_runs=int(os.getenv("MINI_WEB_MAX_CONCURRENT_RUNS", "1")),
+            clock=clock,
         )
         self.key = key
         self.timeout = timeout
@@ -141,9 +152,41 @@ class DemoCore:
         self.bus = EventBus()
         self.pending: dict[str, Pending] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.cleanup_lock = asyncio.Lock()
+        self.stopping = asyncio.Event()
+        self.cleaner = asyncio.create_task(self.maintain())
+
+    # 到期先持久化清理权，再逐个停止实例、清理目录并合并账本
+    async def cleanup_expired(self) -> None:
+        async with self.cleanup_lock:
+            for candidate in self.store.expired():
+                sid = candidate["sid"]
+                try:
+                    if not self.store.claim(candidate):
+                        continue
+                    if self.pool and not await self.pool.retire(sid):
+                        continue
+                    await asyncio.to_thread(remove_session, self.store.root, sid)
+                    self.store.purge(sid)
+                except (OSError, ValueError, sqlite3.Error):
+                    logger.warning("session cleanup deferred")
+
+    # 启动时补扫，停机信号唤醒休眠且不打断正在进行的文件删除
+    async def maintain(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                await self.cleanup_expired()
+            except sqlite3.Error:
+                logger.warning("session scan deferred")
+            try:
+                await asyncio.wait_for(self.stopping.wait(), timeout=60)
+            except TimeoutError:
+                pass
 
     # 服务停止时等待正在执行的任务完成取消与清理
     async def close(self) -> None:
+        self.stopping.set()
+        await self.cleaner
         tasks = list(self.tasks.values())
         for task in tasks:
             task.cancel()
@@ -171,11 +214,16 @@ class DemoCore:
             return {"mode": self.runtime.mode, "model": self.runtime.name}
         if cmd.op == "guest":
             return {"token": self.store.guest(cmd.token)}
-        owner = self.store.owner(cmd.token)
+        owner = self.store.owner(cmd.token, renew=renew_guest(cmd.op, cmd.passive))
+        if cmd.op == "renew":
+            return {"token": cmd.token}
         if cmd.op == "templates":
             return {"templates": TEMPLATES}
         if cmd.op == "files":
-            return self.store.check_session(owner, cmd.sid).view(cmd.path)
+            view = self.store.check_session(owner, cmd.sid).view(cmd.path)
+            if not cmd.passive:
+                self.store.touch(owner, cmd.sid)
+            return view
         if cmd.op == "sandbox":
             self.store.check_session(owner, cmd.sid)
             return {"state": self.pool.status(cmd.sid) if self.pool else "unavailable"}
@@ -183,8 +231,10 @@ class DemoCore:
             return {"sessions": self.store.sessions(owner)}
         if cmd.op == "create":
             return {"session_id": self.store.create(owner, cmd.template)}
-        if cmd.op == "history":
+        if cmd.op in {"history", "open"}:
             runs = self.store.history(owner, cmd.sid)
+            if cmd.op == "open":
+                self.store.touch(owner, cmd.sid)
             pending = self.current_approval(runs[-1]["rid"]) if runs else None
             return {"runs": runs, "pending": pending.public() if pending else None}
         if cmd.op == "submit" and cmd.message:
@@ -225,6 +275,7 @@ class DemoCore:
                     del self.pending[cmd.rid]
                 raise
             del self.pending[cmd.rid]
+            self.store.decided(cmd.rid)
             return {"ok": True}
         raise HandlerError(400, "INVALID_COMMAND")
 

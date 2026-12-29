@@ -189,6 +189,14 @@ class SandboxPool:
     def bind(self, sid: str) -> BoundExecutor:
         return BoundExecutor(self, sid)
 
+    # 过期清理与启动、抢占共用管理锁，运行中或销毁未确认时保留磁盘数据
+    async def retire(self, sid: str) -> bool:
+        async with self.lock:
+            if sid in self.active:
+                return False
+            item = self.instances.get(sid)
+            return item is None or await self.stop_locked(sid, item)
+
     # Core 退出时等待现有回收完成并停止全部实例
     async def close(self) -> None:
         async with self.lock:

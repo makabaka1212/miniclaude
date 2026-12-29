@@ -147,7 +147,7 @@ def commit(
     if not changed:
         return []
     root = workspace.root
-    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".incoming-") as tmp:
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix=f".incoming-{root.name}-") as tmp:
         incoming = Path(tmp)
         stage(incoming, after, large)
         workspace.quota.enforce(root, usage(root), usage(incoming))
@@ -213,7 +213,7 @@ class Bash(BaseTool):
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         try:
             with tempfile.TemporaryDirectory(
-                dir=self.workspace.root.parent, prefix=".incoming-"
+                dir=self.workspace.root.parent, prefix=f".incoming-{self.workspace.root.name}-"
             ) as cache:
                 return await self.execute(params, Path(cache))
         except OSError:

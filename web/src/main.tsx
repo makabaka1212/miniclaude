@@ -91,6 +91,8 @@ function Mark() {
 }
 
 const errors: Record<string, string> = {
+  SESSION_EXPIRED: "此会话已过期，请刷新列表或新建会话。",
+  NOT_FOUND: "记录已清理或不可访问，请刷新列表。",
   LOGIN_REQUIRED: "访客凭证已过期，请刷新页面。",
   WORKSPACE_UNAVAILABLE: "创建工作区失败，请稍后重试。",
   WORKSPACE_QUOTA: "当前工作区容量不足，无法创建示例。",
@@ -201,12 +203,16 @@ function Files({ sid }: { sid: string }) {
   const [failed, setFailed] = useState(false);
   const ref = useRef<HTMLDialogElement>(null);
   const request = useRef(0);
-  async function read(path: string) {
+  async function read(path: string, passive = false) {
     const id = ++request.current;
     setFailed(false);
     try {
       const view: View = await api(
-        "/sessions/" + sid + "/files?path=" + encodeURIComponent(path),
+        "/sessions/" +
+          sid +
+          "/files?path=" +
+          encodeURIComponent(path) +
+          (passive ? "&passive=true" : ""),
       );
       if (request.current !== id) return;
       if (view.kind === "directory") setDirectory(view);
@@ -216,7 +222,7 @@ function Files({ sid }: { sid: string }) {
     }
   }
   useEffect(() => {
-    void read(".");
+    void read(".", true);
   }, [sid]);
   useEffect(() => {
     if (file) ref.current?.showModal();
@@ -449,7 +455,7 @@ function App() {
       setSaving(false);
     }
   }
-  async function select(session: Session, choices = templates) {
+  async function select(session: Session, choices = templates, active = false) {
     const id = session.sid;
     selection.current = id;
     setDrawer("");
@@ -461,7 +467,9 @@ function App() {
     track(true);
     setPending(null);
     setDraft("");
-    const h = await api("/sessions/" + id);
+    const h = active
+      ? await api("/sessions/" + id + "/open", {})
+      : await api("/sessions/" + id);
     if (selection.current !== id) return;
     localStorage.setItem("mini.sid", id);
     setRuns(h.runs);
@@ -510,6 +518,11 @@ function App() {
   }
   useEffect(() => {
     void init();
+    const timer = window.setInterval(
+      () => void api("/guest?renew=true", {}).catch(() => {}),
+      3600000,
+    );
+    return () => window.clearInterval(timer);
   }, []);
   function track(enabled: boolean) {
     follow.current = enabled;
@@ -692,7 +705,7 @@ function App() {
               key={s.sid}
               disabled={saving}
               className={s.sid === sid ? "chosen" : ""}
-              onClick={() => select(s).catch(notice)}
+              onClick={() => select(s, templates, true).catch(notice)}
             >
               <Icon i="chat" />
               <span>
@@ -836,7 +849,7 @@ function App() {
                   </button>
                 )}
                 <small className="privacy">
-                  匿名访客 · 凭证有效期 24 小时 · 请勿提交敏感信息
+                  匿名访客 · 会话自最后活动起保留 24 小时 · 请勿提交敏感信息
                 </small>
               </div>
             )}
