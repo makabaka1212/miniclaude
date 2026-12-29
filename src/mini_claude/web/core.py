@@ -125,7 +125,11 @@ class DemoCore:
         socket_path = os.getenv("MINI_SANDBOX_SOCKET")
         self.executor = executor or (SandboxClient(socket_path) if socket_path else None)
         self.pool = (
-            SandboxPool(self.executor, self.store.max_concurrent_runs, clock=clock)
+            SandboxPool(
+                self.executor,
+                self.store.max_concurrent_runs,
+                clock=time.monotonic if clock is time.time else clock,
+            )
             if self.executor and getattr(type(self.executor), "managed", False) is True
             else None
         )

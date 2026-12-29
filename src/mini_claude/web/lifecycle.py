@@ -73,10 +73,13 @@ class SandboxPool:
 
     # 到时后在锁内复核身份、任务和时间，旧计时器不能误停新实例
     async def wait_idle(self, sid: str, item: Instance) -> None:
-        await asyncio.sleep(self.idle_seconds)
-        async with self.lock:
-            if self.instances.get(sid) is item and item.alarm is asyncio.current_task():
-                await self.reap_locked()
+        while item.idle_since is not None and item.alarm is asyncio.current_task():
+            await asyncio.sleep(max(0.001, item.idle_since + self.idle_seconds - self.clock()))
+            async with self.lock:
+                if self.instances.get(sid) is not item or sid in self.active:
+                    return
+                if item.alarm is asyncio.current_task():
+                    await self.reap_locked()
 
     # 通过可控时钟触发与生产计时器相同的回收检查
     async def reap(self) -> None:

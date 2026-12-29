@@ -771,9 +771,27 @@ function App() {
                     ? template
                       ? template.summary +
                         "。可在右侧浏览源码，也可以编辑下方问题后发送。"
-                      : "这里还没有文件。可以先和 Agent 讨论需求和项目结构。"
+                      : "可以从项目结构开始讨论，或试用受控依赖安装。发送后可逐条审批命令。"
                     : "每个会话都有独立工作区。发送问题后才会调用模型，文件写入与命令执行需经你批准。"}
                 </p>
+                {sid && current?.template === "blank" && (
+                  <button
+                    className="example"
+                    onClick={() => {
+                      edit(
+                        "请分别执行 pip install six==1.17.0 和 npm install is-number@7.0.0，再用 Python 打印 six 的版本，用 Node.js 调用 is-number 判断 42 是否为数字。",
+                      );
+                      input.current?.focus();
+                    }}
+                  >
+                    <Icon i="terminal" />
+                    <div>
+                      验证 Python 和 Node.js 依赖
+                      <small>预填安装与验证命令 · six 和 is-number</small>
+                    </div>
+                    <Icon i="arrow" />
+                  </button>
+                )}
                 {!sid &&
                   templates.map((t) => (
                     <button

@@ -54,7 +54,10 @@ def parts(path: str) -> list[str]:
     names = path.split("/")
     if len(path) > 1024 or any(
         not name
-        or name.startswith(".")
+        or (
+            name.startswith(".")
+            and path not in {"node_modules/dayjs/.editorconfig", "node_modules/.package-lock.json"}
+        )
         or name.endswith((" ", "."))
         or PureWindowsPath(name).is_reserved()
         or re.search(r'[\\:<>"|?*\x00-\x1f]', name)

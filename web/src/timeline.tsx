@@ -126,6 +126,9 @@ const failures: Record<string, string> = {
   command_failed: "命令失败",
   workspace_quota: "当前工作区容量不足",
   site_quota: "全站存储空间不足",
+  source_denied: "仅允许单独安装受控目录中的指定包和版本",
+  source_failed: "软件源不可用或制品校验失败，未安装",
+  install_failed: "依赖安装失败",
 };
 
 // 一轮内按调用编号配对。保留工具前的文本，末段由持久化回答校准。
@@ -221,9 +224,15 @@ export function ToolCards({
             {decision && <p>{rules[decision] || "已处理"}</p>}
             {call.review && <ReviewBody item={call.review} />}
             {end?.data.notice && <p>{end.data.notice}</p>}
-            {!!end?.data.changed?.length && (
-              <p>文件变更 · {end.data.changed.join("、")}</p>
-            )}
+            {!!end?.data.changed?.length &&
+              (end.data.changed.length > 5 ? (
+                <details>
+                  <summary>文件变更 · {end.data.changed.length} 项</summary>
+                  <pre>{end.data.changed.join("\n")}</pre>
+                </details>
+              ) : (
+                <p>文件变更 · {end.data.changed.join("、")}</p>
+              ))}
             {end && (!failed || end.data.exit_code != null) && (
               <>
                 <small>工具输出{end.data.truncated && "（已截断）"}</small>

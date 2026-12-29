@@ -8,9 +8,15 @@ import json
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from deploy.packages import Denied, Registry
+else:
+    from packages import Denied, Registry
 
 FRAME = 24 * 1024 * 1024
 
@@ -90,8 +96,9 @@ class Broker:
     managed = True
 
     # 执行服务只从部署方获得容器镜像和资源策略
-    def __init__(self, limits: Limits) -> None:
+    def __init__(self, limits: Limits, registry: Registry | None = None) -> None:
         self.limits = limits
+        self.registry = registry or Registry()
 
         self.workers: dict[str, Worker] = {}
         self.lifecycle = asyncio.Lock()
@@ -164,6 +171,20 @@ class Broker:
         if type(job["timeout"]) is not int or not 1 <= job["timeout"] <= 120:
             raise ValueError
         timeout = min(job["timeout"], self.limits.seconds)
+        if key not in self.workers:
+            return {"error": "unavailable"}
+        started = time.monotonic()
+        try:
+            package = await self.registry.prepare(job["command"], timeout)
+        except Denied:
+            return {"error": "source_denied"}
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            return {"error": "source_failed"}
+        if package:
+            timeout -= int(time.monotonic() - started)
+            if timeout <= 0:
+                return {"error": "source_failed"}
+            job = {**job, "package": package}
         return await self.exchange(
             key, {**job, "timeout": timeout, "output_limit": self.limits.output_bytes}, timeout
         )

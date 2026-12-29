@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from deploy.sandbox_service import Broker, Limits
@@ -12,6 +13,7 @@ from tests.web.test_write import OneOperation, decide, pending, start
 from mini_claude.web.core import DemoCore
 from mini_claude.web.lifecycle import SandboxPool
 from mini_claude.web.model import RuntimeModel
+from mini_claude.web.sandbox import SandboxClient
 
 
 class Fleet:
@@ -115,6 +117,48 @@ async def test_reenter_during_stop() -> None:
     fleet.resume.set()
     assert (await future) != old and fleet.peak == 1
     await pool.close()
+
+
+@docker
+# 功能：同一内部连接可连续执行已绑定的作业，Core 意外断开时自动释放实例
+# 设计：Windows 仅替换 Unix 连接入口，测试真实协议和容器服务从启动到断线清理
+async def test_persistent_transport() -> None:
+    from deploy.sandbox_service import FRAME
+
+    broker = Broker(Limits())
+    client = SandboxClient("test")
+    server = await asyncio.start_server(broker.serve, "127.0.0.1", 0, limit=FRAME)
+    async with server:
+        pair = await asyncio.open_connection(*server.sockets[0].getsockname(), limit=FRAME)
+        with (
+            patch("mini_claude.web.sandbox.sys"),
+            patch.object(
+                asyncio, "open_unix_connection", new=AsyncMock(return_value=pair), create=True
+            ) as connect,
+        ):
+            token = "c" * 32
+            try:
+                assert (
+                    await client.run(dict(op="start", instance=token, capacity=1, budget=65536))
+                )["started"]
+                for value in ("first", "again"):
+                    result = await client.run(
+                        dict(
+                            op="execute",
+                            instance=token,
+                            files={},
+                            command="echo " + value,
+                            timeout=5,
+                        )
+                    )
+                    assert result["output"] == value + "\n"
+                assert connect.await_count == 1
+            finally:
+                pair[1].close()
+                await pair[1].wait_closed()
+            async with asyncio.timeout(10):
+                while broker.workers:
+                    await asyncio.sleep(0.05)
 
 
 @docker

@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,7 +30,8 @@ def materialize(files: dict[str, str | None]) -> None:
         raise ValueError
     for name, value in sorted(files.items()):
         if not name or any(not part or part.startswith(".") for part in name.split("/")):
-            raise ValueError
+            if name not in {"node_modules/dayjs/.editorconfig", "node_modules/.package-lock.json"}:
+                raise ValueError
         target = ROOT / name
         if value is None:
             target.mkdir(parents=True, exist_ok=True)
@@ -61,7 +63,18 @@ def snapshot() -> dict[str, str | None]:
             for entry in sorted(entries, key=lambda item: item.name):
                 path = Path(entry.path)
                 name = path.relative_to(ROOT).as_posix()
-                if len(result) >= MAX_ENTRIES or len(name) > 1024 or entry.name.startswith("."):
+                if (
+                    len(result) >= MAX_ENTRIES
+                    or len(name) > 1024
+                    or (
+                        entry.name.startswith(".")
+                        and name
+                        not in {
+                            "node_modules/dayjs/.editorconfig",
+                            "node_modules/.package-lock.json",
+                        }
+                    )
+                ):
                     raise ValueError
                 info = path.lstat()
                 if stat.S_ISDIR(info.st_mode):
@@ -194,10 +207,15 @@ def execute(request: dict) -> None:
     limit = min(65536, max(64, int(request["output_limit"])))
     output = bytearray()
     truncated = expired = False
+    package = request.get("package")
+    args = ["/bin/bash", "--noprofile", "--norc", "-c", request["command"]]
+    if package:
+        args = [sys.executable, "-I", "-B", "/opt/install.py"]
     with (
+        installer_input(package) as source,
         subprocess.Popen(
-            ["/bin/bash", "--noprofile", "--norc", "-c", request["command"]],
-            stdin=subprocess.DEVNULL,
+            args,
+            stdin=source,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -206,6 +224,11 @@ def execute(request: dict) -> None:
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "HOME": "/tmp",
                 "LANG": "C.UTF-8",
+                "PYTHONPATH": "/work/python_packages",
+                "NODE_PATH": "/opt/node_modules",
+                "PIP_NO_INDEX": "1",
+                "NPM_CONFIG_OFFLINE": "true",
+                "NPM_CONFIG_UPDATE_NOTIFIER": "false",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 "PYTEST_ADDOPTS": "-p no:cacheprovider",
@@ -248,13 +271,25 @@ def execute(request: dict) -> None:
         "elapsed_ms": round((time.monotonic() - start) * 1000),
         "files": None,
         "quota": quota,
+        "install_failed": bool(package and code),
+        "package": (package["name"] + " " + package["version"]) if package else None,
     }
-    if clean and not expired and not quota:
+    if clean and not expired and not quota and not (package and code):
         try:
             result["files"] = snapshot()
         except (ValueError, OSError):
             pass
     print(json.dumps(result, ensure_ascii=True), flush=True)
+
+
+# 只向固定的安装器传递制品，普通命令的标准输入始终为空
+def installer_input(package: dict | None):
+    if not package:
+        return open(os.devnull, "rb")
+    data = tempfile.TemporaryFile(dir="/tmp")
+    data.write(json.dumps(package).encode())
+    data.seek(0)
+    return data
 
 
 if __name__ == "__main__":

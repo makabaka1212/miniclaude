@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tomllib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -192,7 +193,7 @@ class DemoPermissions(PermissionManager):
                 "command": command.command,
                 "timeout": command.timeout,
                 "scope": "命令可直接创建、修改或删除当前工作区的文件，"
-                "即使已拒绝写文件工具。沙箱默认断网。",
+                "即使已拒绝写文件工具。沙箱断网，受控安装由执行服务下载已核准的包。",
             }
             return await self.request(tool_use_id, tool_name, params, session_id, event_emitter)
         if tool_name == "write_file" and self.writer:
@@ -273,6 +274,23 @@ class DemoModel:
             return ToolCallBlock(id=f"{run_id}-{step}-{name}", name=name, input=params)
 
         example = any(tool["name"] == "check_project" for tool in tool_schemas)
+        installs = ("pip install six==1.17.0", "npm install is-number@7.0.0")
+        if not example and all(cmd in str(question["content"]) for cmd in installs):
+            commands = (
+                *installs,
+                'python -c "import six; print(six.__version__)" && '
+                '''node -p "require('is-number')(42)"''',
+            )
+            if step > 1:
+                blocks = messages[-1]["content"]
+                if not isinstance(blocks, list) or blocks[-1].get("is_error"):
+                    return await self.stream(bus, run_id, "依赖验证未完成，请查看命令结果。")
+                if step > len(commands):
+                    output = json.loads(blocks[-1]["content"])["output"].strip()
+                    return await self.stream(
+                        bus, run_id, "Python 与 Node.js 实际运行输出如下。\n" + output
+                    )
+            return LlmResponse("tool_use", [call("bash", command=commands[step - 1])])
         if not example and step == 1:
             return LlmResponse(stop_reason="tool_use", tool_calls=[call("list_dir")])
 

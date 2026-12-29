@@ -142,6 +142,11 @@ async function main() {
       for (const socket of connections) socket.destroy();
     });
     if (process.env.MINI_TEST_SANDBOX === "1") await verifyCart(pages[0]);
+    if (
+      process.env.MINI_TEST_SANDBOX === "1" &&
+      process.env.MINI_TEST_REGISTRY === "1"
+    )
+      await verifyPackages(pages[0]);
     console.log("HTTPS + WSS browser regression passed");
   } finally {
     await browser?.close();
@@ -214,6 +219,41 @@ async function verifyCart(page) {
     0,
   );
   console.log("Cart approval, real pytest and history passed");
+}
+
+// 在新会话逐条授权官方制品安装与实际导入，检查状态和刷新后的回放。
+async function verifyPackages(page) {
+  await page.getByRole("button", { name: "新建会话" }).click();
+  await page.getByRole("button", { name: /从空白开始/ }).click();
+  await page
+    .getByRole("button", { name: /验证 Python 和 Node.js 依赖/ })
+    .click();
+  assert.equal(await page.locator("article").count(), 0);
+  await page.getByText("沙箱 · 已停止", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("group", { name: "工具审批" });
+  for (const value of [
+    "pip install six==1.17.0",
+    "npm install is-number@7.0.0",
+    "import six",
+  ]) {
+    await card
+      .getByLabel("完整 Bash 命令")
+      .filter({ hasText: value })
+      .waitFor({ timeout: 25000 });
+    await card.getByRole("button", { name: "仅允许本次" }).click();
+  }
+  await page.getByText("已保存", { exact: true }).waitFor();
+  await page.getByText("沙箱 · 空闲", { exact: true }).waitFor();
+  await page.reload();
+  await page.getByText("已保存", { exact: true }).waitFor();
+  await page.locator(".tool-card.ok").nth(2).waitFor();
+  assert.match(
+    await page.locator("article").innerText(),
+    /six 1\.17\.0 已安装.*is-number 7\.0\.0 已安装.*1\.17\.0\s+true/s,
+  );
+  assert.equal(await page.locator(".tool-card.fail").count(), 0);
+  console.log("Verified pip, npm and offline imports in browser");
 }
 
 // 两个独立访客争用同一名额，断线、切换会话和刷新均不得产生第二轮。

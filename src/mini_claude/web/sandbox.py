@@ -191,6 +191,8 @@ class Receipt(BaseModel):
     output: str = Field(max_length=65536)
     files: Files | None
     quota: bool = False
+    install_failed: bool = False
+    package: str | None = None
 
 
 class Bash(BaseTool):
@@ -288,6 +290,12 @@ class Bash(BaseTool):
                 )
             if response.get("error") == "unavailable":
                 return ToolResult("沙箱未能启动，命令未执行。", True, "unavailable")
+            if response.get("error") == "source_denied":
+                return ToolResult(
+                    "来源或版本不允许，请单独安装受控目录中的包。", True, "source_denied"
+                )
+            if response.get("error") == "source_failed":
+                return ToolResult("受控软件源不可用或制品校验失败，未安装。", True, "source_failed")
             receipt = Receipt.model_validate(response)
         except (FileNotFoundError, ConnectionRefusedError):
             return ToolResult("隔离执行服务不可用，命令未执行。", True, "unavailable")
@@ -299,6 +307,9 @@ class Bash(BaseTool):
             failure = "command_timeout"
         elif receipt.quota:
             failure = quota_error
+        elif receipt.install_failed:
+            failure = "install_failed"
+            result["notice"] = "安装失败，本次变更未回写。"
         elif receipt.files is None:
             failure = "sync_failed"
         else:
@@ -316,6 +327,13 @@ class Bash(BaseTool):
             result["notice"] = MESSAGES[failure] + "本次变更未回写。"
         if failure == "command_timeout":
             result["notice"] = "已超时中断，本次修改未回写。"
+        if receipt.package:
+            if failure:
+                result["output"] = "项目依赖未更新。" if not receipt.exit_code else receipt.output
+            else:
+                result["output"] = (
+                    receipt.output.rstrip() + "\n" + receipt.package + " 已安装到当前项目。"
+                )
         if self.workspace.template == "cart":
             result["cart_check"] = check_cart(parsed.command, files, result)
         return ToolResult(json.dumps(result, ensure_ascii=False), bool(failure), failure)
