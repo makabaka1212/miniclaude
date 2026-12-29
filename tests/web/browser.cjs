@@ -83,9 +83,11 @@ async function main() {
         connections.add(socket);
         socket.once("close", () => {
           connections.delete(socket);
-          target.destroy();
+          // 浏览器侧仍强制断线。给上游发送 FIN，避免 Windows 上关闭时再次重置连接。
+          target.end();
+          target.setTimeout(2000, () => target.destroy());
         });
-        socket.on("error", () => target.destroy());
+        socket.on("error", () => socket.destroy());
         target.on("error", (error) => {
           if (error.code !== "ECONNRESET") console.error(error.message);
           socket.destroy();
